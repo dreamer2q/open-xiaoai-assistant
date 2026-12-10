@@ -659,7 +659,64 @@ class ClaudeManager:
     _response_texts: dict[str, str] = {}
     _response_tts_speakers: dict[str, str] = {}
     _tts_lock: asyncio.Lock | None = None
+    _recent_tts_entries: list[tuple[float, str]] = []
     last_error: str | None = None
+
+    @classmethod
+    def _normalize_echo_text(cls, text: str) -> str:
+        import re as _re
+        return _re.sub(r"[\s\W_]+", "", (text or "").lower())
+
+    @classmethod
+    def record_spoken_text(cls, text: str) -> None:
+        """Record recently spoken TTS text so local ASR can discard speaker self-echo."""
+        norm = cls._normalize_echo_text(text)
+        if not norm:
+            return
+        now = time.monotonic()
+        cls._recent_tts_entries.append((now, norm))
+        # Prune entries older than 60s
+        cutoff = now - 60.0
+        cls._recent_tts_entries = [
+            (ts, txt) for ts, txt in cls._recent_tts_entries if ts >= cutoff
+        ][-20:]
+
+    @classmethod
+    def is_likely_tts_echo(cls, asr_text: str) -> bool:
+        """Return True if ASR text closely matches recent speaker TTS output."""
+        cfg = ConfigManager.instance().get_app_config("claude.echo_guard", {}) or {}
+        if cfg is False or (isinstance(cfg, dict) and not cfg.get("enabled", True)):
+            return False
+        window_s = float(cfg.get("window_seconds", 18.0)) if isinstance(cfg, dict) else 18.0
+        overlap_threshold = float(cfg.get("overlap_threshold", 0.60)) if isinstance(cfg, dict) else 0.60
+        min_chars = int(cfg.get("min_chars", 4)) if isinstance(cfg, dict) else 4
+
+        norm_asr = cls._normalize_echo_text(asr_text)
+        if not norm_asr:
+            return False
+
+        now = time.monotonic()
+        cutoff = now - max(1.0, window_s)
+        recent = [txt for ts, txt in cls._recent_tts_entries if ts >= cutoff]
+        if not recent:
+            return False
+
+        for norm_tts in reversed(recent):
+            if norm_asr == norm_tts:
+                return True
+            if len(norm_asr) < min_chars:
+                continue
+            if norm_asr in norm_tts:
+                return True
+            # Bigram containment: fraction of ASR bigrams that appear in recent TTS
+            if len(norm_asr) >= 4 and len(norm_tts) >= 4:
+                asr_bg = [norm_asr[i : i + 2] for i in range(len(norm_asr) - 1)]
+                tts_bg_set = {norm_tts[i : i + 2] for i in range(len(norm_tts) - 1)}
+                hits = sum(1 for bg in asr_bg if bg in tts_bg_set)
+                ratio = hits / len(asr_bg)
+                if ratio >= overlap_threshold:
+                    return True
+        return False
 
     @classmethod
     def _get_tts_lock(cls) -> asyncio.Lock:
@@ -1204,25 +1261,35 @@ class ClaudeManager:
     @classmethod
     async def _handle_compacting_started(cls, session_key: str):
         """Reassure the user concisely if auto-compact triggers mid-foreground voice turn."""
-        from core.ref import get_speaker
+        from core.ref import get_kws, get_speaker
 
         speaker = get_speaker()
         if not speaker:
             return
+        kws = get_kws()
+        reassurance = "记忆有点满，我先整理一下，马上回你"
         logger.info("[Claude] 🗣️ Mid-turn auto-compact detected -> speaking brief reassurance")
         async with cls._get_tts_lock():
+            was_kws_paused = bool(getattr(kws, "paused", True)) if kws else True
+            if kws:
+                kws.pause()
+            try:
+                await open_xiaoai_server.stop_recording()
+            except Exception:
+                pass
             try:
                 await open_xiaoai_server.stop_playing()
             except Exception:
                 pass
             try:
+                cls.record_spoken_text(reassurance)
                 await speaker.run_shell(
                     "/bin/shut_led 2 2>/dev/null; /bin/show_led 3 2>/dev/null; "
                     'ubus -t 1 call mic_audio set_event \'{"event":1,"value":2}\' >/dev/null 2>&1',
                     timeout=2000,
                 )
                 await cls._play_response_with_tts(
-                    "记忆有点满，我先整理一下，马上回你",
+                    reassurance,
                     tts_speaker=cls.get_tts_speaker_for_session_key(session_key),
                 )
             except Exception as exc:
@@ -1237,6 +1304,16 @@ class ClaudeManager:
                         )
                     except Exception:
                         pass
+                await asyncio.sleep(0.28)
+                try:
+                    await open_xiaoai_server.start_recording()
+                except Exception:
+                    pass
+                if kws and not was_kws_paused:
+                    try:
+                        kws.resume(cooldown_seconds=0.35)
+                    except TypeError:
+                        kws.resume()
 
     # ------------------------------------------------------------------
     # Async background task completion & proactive speaker announcements
@@ -1262,12 +1339,38 @@ class ClaudeManager:
 
     @classmethod
     async def _announce_proactively(cls, text: str, session_key: str | None = None):
-        """Speak an unsolicited update (subagent result or heartbeat alert) gently with soft chime + LED 3."""
-        from core.ref import get_speaker
+        """Speak an unsolicited update (subagent result or heartbeat alert) gently with soft chime + LED 3.
+
+        Coordinates cleanly with KWS, VAD, and active ClaudeConversationController so
+        the speaker's own announcement NEVER leaks back into the microphone / ASR loop.
+        """
+        from core.ref import get_kws, get_speaker
+        from core.wakeup_session import EventManager
 
         speaker = get_speaker()
+        kws = get_kws()
         async with cls._get_tts_lock():
+            ctrl = getattr(EventManager, "_claude_controller", None)
+            ctrl_active = bool(ctrl and ctrl.is_active())
+            suspended_ctrl = False
+
+            if kws:
+                kws.pause()
+
+            if ctrl_active and hasattr(ctrl, "suspend_listening_for_tts"):
+                try:
+                    await ctrl.suspend_listening_for_tts()
+                    suspended_ctrl = True
+                except Exception as exc:
+                    logger.debug(f"[Claude] suspend_listening_for_tts error: {exc}")
+            else:
+                try:
+                    await open_xiaoai_server.stop_recording()
+                except Exception:
+                    pass
+
             try:
+                cls.record_spoken_text(text)
                 try:
                     await open_xiaoai_server.stop_playing()
                 except Exception:
@@ -1307,6 +1410,27 @@ class ClaudeManager:
                         await speaker.run_shell("/bin/shut_led 3 2>/dev/null", timeout=2000)
                     except Exception:
                         pass
+                # Acoustic drain while mic is still OFF so room echo never leaks back into VAD/KWS
+                await asyncio.sleep(0.32)
+                if suspended_ctrl and ctrl and ctrl.is_active():
+                    try:
+                        await ctrl.resume_listening_after_tts()
+                    except Exception as exc:
+                        logger.debug(f"[Claude] resume_listening_after_tts error: {exc}")
+                else:
+                    try:
+                        await open_xiaoai_server.start_recording()
+                    except Exception:
+                        pass
+                    still_active = bool(
+                        getattr(EventManager, "_claude_controller", None)
+                        and EventManager._claude_controller.is_active()
+                    )
+                    if kws and not still_active:
+                        try:
+                            kws.resume(cooldown_seconds=0.45)
+                        except TypeError:
+                            kws.resume()
 
     @classmethod
     async def close(cls):

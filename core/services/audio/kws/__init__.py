@@ -18,14 +18,22 @@ class _KWS:
         set_kws(self)
         self.config_manager = ConfigManager.instance()
         self.vad_threshold = 0.10
-        
+
         # VAD 状态变量
         self.vad_active = False
         self.vad_speech_frames = 0  # 语音帧计数
         self.vad_silence_frames = 0  # 静音帧计数
         self.vad_min_silence_frames = 15  # 静默超过该帧数则判定为说完
         self.vad_start_time = time.time()
-        
+
+        # 防回声 / 防连触发控制
+        self.trigger_cooldown_seconds = 1.2
+        self._reset_needed = False
+        self._resume_not_before = 0.0
+        self._cooldown_until = 0.0
+        self.stream = None
+        self.paused = True
+
         # 设置帧大小为 512 以兼容 Silero VAD
         self.frame_size = 512
         self.sample_rate = 16000
@@ -41,6 +49,9 @@ class _KWS:
         kws_config = self.config_manager.get_app_config("kws", {})
         min_silence_ms = kws_config.get("min_silence_duration", 480)
         self.vad_min_silence_frames = int(min_silence_ms / self.frame_duration_ms)
+        self.trigger_cooldown_seconds = float(
+            kws_config.get("trigger_cooldown_seconds", 1.2)
+        )
 
     def _on_config_reload(self, *_args):
         """配置重载后刷新运行时参数。"""
@@ -59,87 +70,147 @@ class _KWS:
 
         # 启动 KWS 服务
         self.paused = False
+        self._reset_needed = False
         self.thread = threading.Thread(target=self._detection_loop, daemon=True)
         self.thread.start()
         config = ConfigManager.instance()
         keywords_score = config.get_app_config("kws.keywords_score", 2.0)
         keywords_threshold = config.get_app_config("kws.keywords_threshold", 0.2)
         min_silence_ms = config.get_app_config("kws.min_silence_duration", 480)
-        logger.kws_event("关键词唤醒服务启动", f"关键词:[score:{keywords_score}, threshold:{keywords_threshold}], VAD:[threshold:{self.vad_threshold}, min_silence:{min_silence_ms}ms]")
+        logger.kws_event(
+            "关键词唤醒服务启动",
+            f"关键词:[score:{keywords_score}, threshold:{keywords_threshold}], "
+            f"VAD:[threshold:{self.vad_threshold}, min_silence:{min_silence_ms}ms, "
+            f"cooldown:{self.trigger_cooldown_seconds}s]",
+        )
 
     def get_file_path(self, file_name: str):
         current_dir = os.path.dirname(os.path.abspath(__file__))
         return os.path.join(current_dir, "../../../models", file_name)
 
+    def flush(self):
+        """Mark KWS decoder & ring buffer to be cleanly reset on the KWS thread."""
+        self._reset_needed = True
+        if self.stream:
+            try:
+                self.stream.clear_input()
+            except Exception:
+                pass
+
     def pause(self):
         self.paused = True
+        self.flush()
 
-    def resume(self):
+    def resume(self, cooldown_seconds: float = 0.0):
+        self.flush()
+        if cooldown_seconds and cooldown_seconds > 0:
+            self._resume_not_before = max(
+                self._resume_not_before,
+                time.monotonic() + float(cooldown_seconds),
+            )
         self.paused = False
+
+    def _perform_thread_reset(self):
+        """Execute Sherpa/VAD reset safely inside the KWS detection thread."""
+        self.vad_active = False
+        self.vad_speech_frames = 0
+        self.vad_silence_frames = 0
+        try:
+            SherpaOnnx.reset()
+        except Exception:
+            pass
+        if self.stream:
+            try:
+                self.stream.clear_input()
+            except Exception:
+                pass
+        self._reset_needed = False
+
+    def _on_keyword_triggered(self, result: str):
+        logger.wakeup(result, module="KWS")
+        self.vad_active = False
+        self.vad_speech_frames = 0
+        self.vad_silence_frames = 0
+        self._cooldown_until = time.monotonic() + max(0.0, self.trigger_cooldown_seconds)
+        try:
+            SherpaOnnx.reset()
+        except Exception:
+            pass
+        if self.stream:
+            try:
+                self.stream.clear_input()
+            except Exception:
+                pass
+        self.on_message(result)
 
     def _detection_loop(self):
         SherpaOnnx.start()
         self.stream.start_stream()
         while True:
-            # 读取缓冲区音频数据
+            if self._reset_needed:
+                self._perform_thread_reset()
+
+            # 读取缓冲区音频数据（暂停期间持续丢弃旧音频，防止恢复后读到历史回声）
             frames = self.stream.read(self.frame_size)
             if len(frames) != self.frame_size * 2:
                 time.sleep(0.01)
                 continue
 
-            # 在说话和监听状态时，暂停 KWS
+            now = time.monotonic()
             xiaozhi = get_xiaozhi()
             if (
                 not frames
                 or self.paused
+                or now < self._resume_not_before
+                or now < self._cooldown_until
                 or (
-                    xiaozhi and xiaozhi.device_state
+                    xiaozhi
+                    and xiaozhi.device_state
                     in [DeviceState.LISTENING, DeviceState.SPEAKING]
                 )
             ):
+                if self.vad_active:
+                    self._perform_thread_reset()
                 time.sleep(0.01)
                 continue
 
             # 先进行 VAD 检测
             speech_prob = Silero.vad(frames, self.sample_rate) or 0
             is_speech = speech_prob >= self.vad_threshold
-            
+
             if is_speech:
                 # 检测到语音，立即激活
                 if not self.vad_active:
                     self.vad_active = True
                     self.vad_start_time = time.time()
                     logger.debug("检测到语音，开始 KWS 检测", module="KWS")
-                
+
                 self.vad_silence_frames = 0
-                
+
                 # 只在有语音时才进行 KWS 检测
                 result = SherpaOnnx.kws(frames)
                 if result:
-                    logger.wakeup(result, module="KWS")
-                    self.on_message(result)
-                    # 唤醒后重置状态
-                    self.vad_active = False
-                    self.vad_silence_frames = 0
-                    
+                    self._on_keyword_triggered(result)
+
             else:
                 # 静音处理
                 if self.vad_active:
                     self.vad_silence_frames += 1
-                    
+
                     # 在激活状态下，允许一定的静音间隙
                     if self.vad_silence_frames <= self.vad_min_silence_frames:
                         # 继续将音频送入 KWS，允许短暂的静音
                         result = SherpaOnnx.kws(frames)
                         if result:
-                            logger.wakeup(result, module="KWS")
-                            self.on_message(result)
-                            self.vad_active = False
-                            self.vad_silence_frames = 0
+                            self._on_keyword_triggered(result)
                     else:
                         # 静音超过阈值，停止处理
                         duration_ms = self.vad_silence_frames * self.frame_duration_ms
-                        active_duration_ms = (time.time() - self.vad_start_time) * 1000 if hasattr(self, 'vad_start_time') else -1
+                        active_duration_ms = (
+                            (time.time() - self.vad_start_time) * 1000
+                            if hasattr(self, "vad_start_time")
+                            else -1
+                        )
                         logger.debug(
                             (
                                 f"检测到持续静音（{duration_ms:.0f}ms），暂停 KWS，"
@@ -149,9 +220,6 @@ class _KWS:
                         )
                         self.vad_active = False
                         self.vad_silence_frames = 0
-                        # Reset Sherpa stream to discard partial recognition state,
-                        # preventing leftover audio from the previous utterance
-                        # from combining with the next one.
                         SherpaOnnx.reset()
 
     def on_message(self, text: str):

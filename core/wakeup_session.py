@@ -152,6 +152,7 @@ class WakeupSessionManager:
         if (
             source == "kws"
             and self._claude_controller
+            and self._claude_controller.is_active()
             and isinstance(text, str)
             and self._matches_configured_wakeup(text)
         ):
@@ -163,6 +164,9 @@ class WakeupSessionManager:
                 logger.info(f"[Wakeup] Routing mid-turn wakeup ({text}) to Claude Steer")
                 await self._claude_controller.handle_steer_wakeup()
                 return
+            # Already in active listening turn — ignore stray duplicate KWS trigger
+            logger.debug(f"[Wakeup] Ignoring duplicate KWS ({text}) while Claude is actively listening")
+            return
 
         before_wakeup = self.config.get_app_config("wakeup.before_wakeup")
         kws = get_kws()
@@ -199,9 +203,12 @@ class WakeupSessionManager:
             source,
             get_app(),
         )
-        if kws:
-            kws.resume()
         logger.info(f"[Wakeup] before_wakeup returned: {should_wakeup}")
+        if should_wakeup is None and kws:
+            try:
+                kws.resume(cooldown_seconds=0.35)
+            except TypeError:
+                kws.resume()
         if should_wakeup is not None:
             await self.reset_all_sessions()
 
@@ -314,7 +321,10 @@ class WakeupSessionManager:
             self._claude_controller = None
             self._claude_task = None
             if kws:
-                kws.resume()
+                try:
+                    kws.resume(cooldown_seconds=0.50)
+                except TypeError:
+                    kws.resume()
 
     async def reset_all_sessions(self):
         """Reset all active sessions before starting a new one.
