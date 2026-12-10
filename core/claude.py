@@ -1,25 +1,37 @@
 """Claude Code (via magpie) full-duplex native backend manager.
 
+Runs `magpie claude run -p --input-format stream-json --output-format stream-json --verbose`
+directly as a persistent subprocess per session key — no extra HTTP adapter required.
+
 Key capabilities:
-  1. Persistent `magpie claude run -p --input-format stream-json --output-format stream-json`
-     subprocess per session_key with a continuous background stdout event loop.
+  1. Persistent `stream-json` subprocess + `--append-system-prompt` (audio-first voice rules).
   2. Automatic session_id persistence & `--resume` recovery across restarts.
   3. Non-blocking mid-turn `steer()` injection into stdin without cancelling thinking.
   4. Native background task / Subagent tracking (`task_started`, `task_progress`,
-     `background_tasks_changed`, `task_notification`) and automatic proactive TTS
-     announcement when a background subagent finishes asynchronously.
-  5. Periodic Heartbeat scheduler (default 30 min): sends `[HEARTBEAT]` to Claude;
-     replies matching `HEARTBEAT_OK` are silently ignored, while important alerts
-     are spoken via the XiaoAI speaker.
+     `background_tasks_changed`, `task_notification`) and polished proactive TTS
+     announcement (soft chime + LED 3 audio bar) when a background subagent finishes.
+  5. Adaptive idle-time auto-compact: dynamically tracks each model's true
+     `contextWindow` (e.g. 1M or 200K) and `context_tokens`; silently runs `/compact`
+     only after prolonged user idle (default >= 1h) and above threshold (default 65%).
+     Also listens for live `status == "compacting"` during foreground turns to speak a
+     brief reassurance so the user never thinks the speaker hung.
+  6. Isolated lightweight Heartbeat scheduler (default 30 min): runs in an ephemeral
+     `--no-session-persistence` process so `HEARTBEAT_OK` ticks never bloat main context.
 """
 
+import array
 import asyncio
 import datetime
 import json
 import os
 import re
+import subprocess
+import time
 import uuid
+import wave
 from typing import Any, Callable, Coroutine
+
+import open_xiaoai_server
 
 from core.utils.base import get_env
 from core.utils.config import ConfigManager
@@ -27,6 +39,8 @@ from core.utils.logger import logger
 
 _STREAM_READER_LIMIT = 10 * 1024 * 1024  # 10 MiB per NDJSON line
 _SILENT_SENTINELS = frozenset({"HEARTBEAT_OK", "NOOP", "SILENT", "[SILENT]", "[NOOP]"})
+_PCM_SAMPLE_RATE = 24000
+_PCM_BYTES_PER_SEC = _PCM_SAMPLE_RATE * 2
 
 
 def _is_silent_reply(text: str | None) -> bool:
@@ -43,25 +57,121 @@ def _is_silent_reply(text: str | None) -> bool:
     return False
 
 
+def _build_claude_env(magpie_addr: str) -> dict[str, str]:
+    env = os.environ.copy()
+    if magpie_addr:
+        env["MAGPIE_ADDR"] = magpie_addr
+    extra_path = f"{os.path.expanduser('~/.local/bin')}:/opt/homebrew/bin:/usr/local/bin"
+    current_path = env.get("PATH", "")
+    if extra_path not in current_path:
+        env["PATH"] = f"{extra_path}:{current_path}" if current_path else extra_path
+    return env
+
+
+def _load_pcm_file(path: str, volume: float = 0.65) -> bytes | None:
+    """Load a local WAV (or ffmpeg-decodable audio) into 24kHz mono int16 PCM."""
+    if not path or not os.path.isfile(path):
+        return None
+    volume = max(0.05, min(1.5, float(volume)))
+    pcm: bytes | None = None
+    try:
+        if path.lower().endswith(".wav"):
+            with wave.open(path, "rb") as wf:
+                if (
+                    wf.getnchannels() == 1
+                    and wf.getsampwidth() == 2
+                    and wf.getframerate() == _PCM_SAMPLE_RATE
+                ):
+                    pcm = wf.readframes(wf.getnframes())
+        if pcm is None:
+            pcm = subprocess.check_output(
+                [
+                    "ffmpeg", "-v", "error", "-i", path,
+                    "-f", "s16le", "-ac", "1", "-ar", str(_PCM_SAMPLE_RATE), "-",
+                ],
+                stderr=subprocess.DEVNULL,
+            )
+    except Exception as exc:
+        logger.debug(f"[Claude] Failed to load audio {path!r}: {exc}")
+        return None
+
+    if not pcm:
+        return None
+    if abs(volume - 1.0) > 1e-3:
+        samples = array.array("h")
+        samples.frombytes(pcm)
+        for i, s in enumerate(samples):
+            v = int(s * volume)
+            if v > 32767:
+                v = 32767
+            elif v < -32768:
+                v = -32768
+            samples[i] = v
+        pcm = samples.tobytes()
+    return pcm
+
+
+def _seed_context_tokens_from_jsonl(cwd: str, session_id: str | None) -> int:
+    """Best-effort read of the latest context token count from Claude's session JSONL."""
+    if not cwd or not session_id:
+        return 0
+    try:
+        slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(cwd))
+        path = os.path.expanduser(f"~/.claude/projects/{slug}/{session_id}.jsonl")
+        if not os.path.isfile(path):
+            return 0
+        # Read tail (~256 KiB) for speed
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > 262144:
+                f.seek(size - 262144)
+                f.readline()  # align to next full line
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+        for raw in reversed(lines):
+            if '"usage"' not in raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            msg = d.get("message")
+            if not isinstance(msg, dict):
+                continue
+            u = msg.get("usage")
+            if isinstance(u, dict):
+                total = (
+                    int(u.get("input_tokens") or 0)
+                    + int(u.get("cache_read_input_tokens") or 0)
+                    + int(u.get("cache_creation_input_tokens") or 0)
+                )
+                if total > 0:
+                    return total
+    except Exception:
+        pass
+    return 0
+
+
 class _ClaudeSessionProcess:
-    """Manages one persistent full-duplex Claude Code stream-json subprocess."""
+    """Manages one persistent `magpie claude run` stream-json subprocess."""
 
     def __init__(
         self,
         session_key: str,
+        *,
         on_session_id: Callable[[str, str], None],
         on_unsolicited_result: Callable[[str, str | None, bool, bool], Coroutine[Any, Any, None]],
+        on_compacting_started: Callable[[str], Coroutine[Any, Any, None]] | None = None,
     ):
         self.session_key = session_key
         self._on_session_id = on_session_id
         self._on_unsolicited_result = on_unsolicited_result
+        self._on_compacting_started = on_compacting_started
+        self._stdin_lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
 
         self.proc: asyncio.subprocess.Process | None = None
         self.stdout_task: asyncio.Task | None = None
         self.stderr_task: asyncio.Task | None = None
-        self._stdin_lock = asyncio.Lock()
-        self._start_lock = asyncio.Lock()
-
         self.session_id: str | None = None
         self.model_active: str | None = None
         self.stderr_tail: list[str] = []
@@ -69,10 +179,19 @@ class _ClaudeSessionProcess:
         # Full-duplex turn tracking
         self.active_turn_future: asyncio.Future | None = None
         self.active_heartbeat_future: asyncio.Future | None = None
+        self.active_compact_future: asyncio.Future | None = None
         self.is_busy: bool = False
         self.active_tasks: dict[str, dict[str, Any]] = {}
         self._assistant_chunks: list[str] = []
         self._pending_heartbeat: bool = False
+        self._pending_compact: bool = False
+
+        # Context & compaction telemetry
+        self.context_tokens: int = 0
+        self.context_window: int = 0
+        self.is_compacting: bool = False
+        self.last_compact_at: str | None = None
+        self.last_user_activity_ts: float = 0.0
 
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
@@ -86,6 +205,7 @@ class _ClaudeSessionProcess:
         permission_mode: str,
         model: str,
         effort: str,
+        append_system_prompt: str,
         extra_args: list[str],
         resume_session_id: str | None = None,
     ):
@@ -101,6 +221,7 @@ class _ClaudeSessionProcess:
                 permission_mode=permission_mode,
                 model=model,
                 effort=effort,
+                append_system_prompt=append_system_prompt,
                 extra_args=extra_args,
                 resume_session_id=resume_session_id,
             )
@@ -114,6 +235,7 @@ class _ClaudeSessionProcess:
         permission_mode: str,
         model: str,
         effort: str,
+        append_system_prompt: str,
         extra_args: list[str],
         resume_session_id: str | None = None,
     ):
@@ -135,29 +257,31 @@ class _ClaudeSessionProcess:
             cmd.extend(["--model", model])
         if effort:
             cmd.extend(["--effort", effort])
+        if append_system_prompt:
+            cmd.extend(["--append-system-prompt", append_system_prompt])
         if resume_session_id:
             cmd.extend(["--resume", resume_session_id])
         if extra_args:
             cmd.extend(extra_args)
 
-        env = os.environ.copy()
-        if magpie_addr:
-            env["MAGPIE_ADDR"] = magpie_addr
-        extra_path = f"{os.path.expanduser('~/.local/bin')}:/opt/homebrew/bin:/usr/local/bin"
-        current_path = env.get("PATH", "")
-        if extra_path not in current_path:
-            env["PATH"] = f"{extra_path}:{current_path}" if current_path else extra_path
+        env = _build_claude_env(magpie_addr)
 
         self.stderr_tail.clear()
         self.active_tasks.clear()
         self._assistant_chunks.clear()
         self.is_busy = False
+        self.is_compacting = False
         self._pending_heartbeat = False
+        self._pending_compact = False
+
+        if resume_session_id and self.context_tokens == 0:
+            self.context_tokens = _seed_context_tokens_from_jsonl(cwd, resume_session_id)
 
         logger.info(
             f"[Claude] Starting session process key={self.session_key} "
             f"cwd={cwd} model={model or '<default>'} effort={effort or '<default>'} "
-            f"perm={permission_mode} resume={resume_session_id or '<new>'}"
+            f"perm={permission_mode} sys_prompt={'yes' if append_system_prompt else 'no'} "
+            f"resume={resume_session_id or '<new>'}"
         )
         self.proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -196,20 +320,19 @@ class _ClaudeSessionProcess:
                 raw = await self.proc.stderr.readline()
                 if not raw:
                     break
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                self.stderr_tail.append(line)
-                if len(self.stderr_tail) > 30:
-                    del self.stderr_tail[:-30]
-                logger.debug(f"[Claude stderr:{self.session_key}] {line}")
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    self.stderr_tail.append(line)
+                    if len(self.stderr_tail) > 40:
+                        self.stderr_tail.pop(0)
+                    logger.debug(f"[Claude stderr:{self.session_key}] {line}")
         except asyncio.CancelledError:
             pass
         except Exception as exc:
             logger.debug(f"[Claude stderr:{self.session_key}] drain error: {exc}")
 
     async def _read_stdout_loop(self):
-        """Continuous reader handling foreground turns, async subagent wakeups, and heartbeats."""
+        """Continuous reader handling foreground turns, compact events, subagent wakeups, and heartbeats."""
         proc = self.proc
         if not proc or not proc.stdout:
             return
@@ -217,25 +340,29 @@ class _ClaudeSessionProcess:
             while True:
                 raw = await proc.stdout.readline()
                 if not raw:
-                    rc = await proc.wait()
+                    rc = proc.returncode
                     tail = " | ".join(self.stderr_tail[-5:])
-                    err_msg = f"Claude process exited (code={rc}): {tail}"
-                    logger.warning(f"[Claude] {err_msg}")
+                    logger.warning(
+                        f"[Claude] Process EOF key={self.session_key} rc={rc} stderr={tail!r}"
+                    )
                     self.is_busy = False
+                    self.is_compacting = False
                     self.active_tasks.clear()
-                    self._fail_pending_futures(RuntimeError(err_msg))
+                    self._fail_pending_futures(
+                        RuntimeError(f"Claude process exited (rc={rc}): {tail}")
+                    )
                     break
 
                 line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
+                if not line or not line.startswith("{"):
+                    if line:
+                        logger.debug(f"[Claude stdout:{self.session_key}] {line}")
                     continue
-                if not line.startswith("{"):
-                    logger.debug(f"[Claude stdout:{self.session_key}] {line}")
-                    continue
+
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
-                    logger.debug(f"[Claude stdout:{self.session_key}] non-json: {line[:120]}")
+                    logger.debug(f"[Claude] Non-JSON line: {line[:200]}")
                     continue
 
                 self._handle_event(event)
@@ -244,12 +371,29 @@ class _ClaudeSessionProcess:
         except Exception as exc:
             logger.error(f"[Claude] stdout reader error: {type(exc).__name__}: {exc}")
             self.is_busy = False
+            self.is_compacting = False
             self._fail_pending_futures(exc)
 
     def _fail_pending_futures(self, exc: Exception):
-        for fut in (self.active_turn_future, self.active_heartbeat_future):
+        for fut in (self.active_turn_future, self.active_heartbeat_future, self.active_compact_future):
             if fut and not fut.done():
                 fut.set_exception(exc)
+
+    def _update_context_window_from_model_usage(self, model_usage: Any):
+        if not isinstance(model_usage, dict):
+            return
+        chosen = None
+        if self.model_active and isinstance(model_usage.get(self.model_active), dict):
+            chosen = model_usage[self.model_active]
+        else:
+            for val in model_usage.values():
+                if isinstance(val, dict) and val.get("contextWindow"):
+                    chosen = val
+                    break
+        if chosen:
+            cw = int(chosen.get("contextWindow") or 0)
+            if cw > 0:
+                self.context_window = cw
 
     def _handle_event(self, event: dict[str, Any]):
         ev_type = event.get("type")
@@ -267,6 +411,37 @@ class _ClaudeSessionProcess:
                     f"[Claude] Ready session_id={self.session_id} "
                     f"model={self.model_active} perm={event.get('permissionMode')}"
                 )
+            elif subtype == "status":
+                status_val = event.get("status")
+                if status_val == "compacting":
+                    was_compacting = self.is_compacting
+                    self.is_compacting = True
+                    logger.info(
+                        f"[Claude] 🗜️ Context compacting started "
+                        f"(tokens={self.context_tokens}, window={self.context_window or 'unknown'})"
+                    )
+                    if (
+                        not was_compacting
+                        and not self._pending_compact
+                        and self._on_compacting_started
+                        and self.active_turn_future
+                        and not self.active_turn_future.done()
+                    ):
+                        asyncio.create_task(self._on_compacting_started(self.session_key))
+                elif status_val is None and self.is_compacting:
+                    self.is_compacting = False
+            elif subtype == "compact_boundary":
+                self.is_compacting = False
+                self.last_compact_at = datetime.datetime.now().isoformat(timespec="seconds")
+                meta = event.get("compact_metadata") or {}
+                pre_tokens = meta.get("pre_tokens")
+                trigger = meta.get("trigger")
+                # Reset token estimate until the next assistant usage reports exact post-compact size
+                if isinstance(pre_tokens, (int, float)) and pre_tokens > 0:
+                    self.context_tokens = min(self.context_tokens, int(pre_tokens * 0.25))
+                logger.info(
+                    f"[Claude] ✅ Context compact complete (trigger={trigger}, pre_tokens={pre_tokens})"
+                )
             elif subtype == "background_tasks_changed":
                 tasks = event.get("tasks") or []
                 new_map: dict[str, dict[str, Any]] = {}
@@ -275,7 +450,6 @@ class _ClaudeSessionProcess:
                         new_map[str(t["task_id"])] = {
                             "task_id": str(t["task_id"]),
                             "task_type": t.get("task_type", ""),
-                            "subagent_type": t.get("subagent_type", ""),
                             "description": t.get("description", ""),
                             "status": t.get("status", "running"),
                         }
@@ -315,11 +489,20 @@ class _ClaudeSessionProcess:
                 )
 
         elif ev_type == "assistant":
-            # Only accumulate parent assistant text, ignoring internal subagent messages
+            # Only accumulate parent assistant text & context usage, ignoring subagent turns
             if event.get("parent_tool_use_id") is not None:
                 return
             msg = event.get("message")
             if isinstance(msg, dict):
+                usage = msg.get("usage")
+                if isinstance(usage, dict):
+                    ctx = (
+                        int(usage.get("input_tokens") or 0)
+                        + int(usage.get("cache_read_input_tokens") or 0)
+                        + int(usage.get("cache_creation_input_tokens") or 0)
+                    )
+                    if ctx > 0:
+                        self.context_tokens = ctx
                 content = msg.get("content")
                 if isinstance(content, list):
                     for block in content:
@@ -330,6 +513,9 @@ class _ClaudeSessionProcess:
 
         elif ev_type == "result":
             self.is_busy = False
+            self.is_compacting = False
+            self._update_context_window_from_model_usage(event.get("modelUsage"))
+
             is_error = bool(event.get("is_error"))
             result_text = event.get("result")
             if isinstance(result_text, str) and result_text.strip():
@@ -345,7 +531,15 @@ class _ClaudeSessionProcess:
                 fut.set_result((final_text, self.session_id, is_error))
                 return
 
-            # 2. Heartbeat turn waiting?
+            # 2. Silent idle auto-compact waiting?
+            if self.active_compact_future and not self.active_compact_future.done():
+                fut = self.active_compact_future
+                self.active_compact_future = None
+                self._pending_compact = False
+                fut.set_result((final_text, self.session_id, is_error))
+                return
+
+            # 3. Legacy inline heartbeat turn waiting?
             if self.active_heartbeat_future and not self.active_heartbeat_future.done():
                 fut = self.active_heartbeat_future
                 self.active_heartbeat_future = None
@@ -353,9 +547,12 @@ class _ClaudeSessionProcess:
                 fut.set_result((final_text, self.session_id, is_error))
                 return
 
-            # 3. Unsolicited async wakeup (e.g., background subagent finished after user turn ended)
+            # 4. Unsolicited async wakeup (e.g., background subagent finished after user turn ended)
             was_hb = self._pending_heartbeat
             self._pending_heartbeat = False
+            if self._pending_compact:
+                self._pending_compact = False
+                return
             asyncio.create_task(
                 self._on_unsolicited_result(self.session_key, final_text, is_error, was_hb)
             )
@@ -364,6 +561,7 @@ class _ClaudeSessionProcess:
         proc = self.proc
         self.proc = None
         self.is_busy = False
+        self.is_compacting = False
         self.active_tasks.clear()
         for task in (self.stdout_task, self.stderr_task):
             if task and not task.done():
@@ -388,46 +586,63 @@ class _ClaudeSessionProcess:
 
 
 class ClaudeManager:
-    """Native Claude Code backend manager for open-xiaoai-bridge."""
-
-    XIAOAI_TTS_SPEAKER = "xiaoai"
+    """Manager for native Claude Code subprocess sessions, Steer, Auto-Compact, and Heartbeat."""
 
     _initialized = False
-    _reload_listener_registered = False
     _enabled = False
-
     _magpie_bin = os.path.expanduser("~/.local/bin/magpie")
     _magpie_addr = "127.0.0.1:3426"
     _cwd = os.path.expanduser("~/services/ai-butler")
     _sessions_path = os.path.expanduser("~/services/ai-butler/sessions.json")
     _permission_mode = "bypassPermissions"
-    _model = "auto/deepseek-v4.1-flash"
-    _effort = "low"
+    _model = ""
+    _effort = ""
+    _append_system_prompt = ""
     _extra_args: list[str] = []
     _session_key = "agent:butler:open-xiaoai-bridge"
     _response_timeout = 300
     _reset_keywords: list[str] = ["开启新对话", "新开对话", "重置对话"]
-    _tts_provider: str | None = None
-    _tts_speaker = "xiaoai"
-    _session_tts_speakers: dict[str, str] = {}
-    _tts_speed = 1.0
-    _rule_prompt = ""
-    _rule_prompt_for_skill = ""
 
-    # Heartbeat config & state
+    # Heartbeat config
     _heartbeat_enabled = True
     _heartbeat_interval = 1800
-    _heartbeat_quiet_hours: tuple[int, int] = (23, 8)
+    _heartbeat_quiet_hours = (23, 8)
+    _heartbeat_isolated = True
+    _heartbeat_model = ""
     _heartbeat_task: asyncio.Task | None = None
     _last_heartbeat_at: str | None = None
     _last_heartbeat_result: str | None = None
     _last_heartbeat_silent: bool | None = None
 
+    # Adaptive idle auto-compact config
+    _auto_compact_enabled = True
+    _auto_compact_idle_seconds = 3600
+    _auto_compact_threshold_ratio = 0.65
+    _auto_compact_max_tokens = 0
+    _auto_compact_check_interval = 300
+    _auto_compact_instructions = (
+        "保留近期话题、用户偏好和未完成事项，重要事实已记录在 memory/ 目录中。"
+    )
+    _auto_compact_task: asyncio.Task | None = None
+    _seeded_context_tokens: int = 0
+
+    # Proactive announcement audio chime
+    _announce_sound_path = ""
+    _announce_sound_volume = 0.65
+    _announce_pcm_cache: tuple[str, float, bytes] | None = None
+
+    _tts_provider: str | None = None
+    _tts_speaker = "xiaoai"
+    _tts_speed = 1.0
+    _session_tts_speakers: dict[str, str] = {}
+    _rule_prompt = ""
+    _rule_prompt_for_skill = ""
+
     _processes: dict[str, _ClaudeSessionProcess] = {}
     _persisted_sessions: dict[str, str] = {}
     _response_events: dict[str, asyncio.Future] = {}
     _response_texts: dict[str, str] = {}
-    _response_tts_speakers: dict[str, str | None] = {}
+    _response_tts_speakers: dict[str, str] = {}
     _tts_lock: asyncio.Lock | None = None
     last_error: str | None = None
 
@@ -438,32 +653,39 @@ class ClaudeManager:
         return cls._tts_lock
 
     @classmethod
-    def initialize_from_config(cls, enabled: bool | None = None):
-        logger.info("[Claude] Initializing from config...")
-        cls.reload_from_config(enabled=enabled)
-        cls._load_persisted_sessions()
-        cls._initialized = True
+    def _get_announce_pcm(cls) -> bytes | None:
+        if not cls._announce_sound_path:
+            return None
+        if (
+            cls._announce_pcm_cache is not None
+            and cls._announce_pcm_cache[0] == cls._announce_sound_path
+            and cls._announce_pcm_cache[1] == cls._announce_sound_volume
+        ):
+            return cls._announce_pcm_cache[2]
+        pcm = _load_pcm_file(cls._announce_sound_path, cls._announce_sound_volume)
+        if pcm:
+            cls._announce_pcm_cache = (cls._announce_sound_path, cls._announce_sound_volume, pcm)
+        return pcm
 
     @classmethod
-    def reload_from_config(cls, enabled: bool | None = None):
-        config_manager = ConfigManager.instance()
-        if not cls._reload_listener_registered:
-            config_manager.add_reload_listener(
-                lambda _old, _new: cls.reload_from_config()
-            )
-            cls._reload_listener_registered = True
+    def initialize_from_config(cls):
+        """Initialize ClaudeManager from APP_CONFIG['claude'] and environment variables."""
+        if cls._initialized:
+            return
+        cls._initialized = True
+        logger.info("[Claude] Initializing from config...")
 
-        config = config_manager.get_app_config("claude", {})
+        config = ConfigManager.instance().get_app_config("claude", {}) or {}
+        if not isinstance(config, dict):
+            config = {}
 
-        if enabled is not None:
-            cls._enabled = enabled
+        env_enabled = get_env("CLAUDE_ENABLE", "").lower()
+        if env_enabled in ("1", "true", "yes"):
+            cls._enabled = True
+        elif env_enabled in ("0", "false", "no"):
+            cls._enabled = False
         else:
-            env_enabled = get_env("CLAUDE_ENABLE")
-            cls._enabled = (
-                env_enabled.lower() in ("1", "true", "yes")
-                if env_enabled is not None
-                else False
-            )
+            cls._enabled = bool(config.get("enabled", False))
 
         cls._magpie_bin = os.path.expanduser(
             str(config.get("magpie_bin", "~/.local/bin/magpie") or "~/.local/bin/magpie")
@@ -478,9 +700,20 @@ class ClaudeManager:
                 or "~/services/ai-butler/sessions.json"
             )
         )
-        cls._permission_mode = str(config.get("permission_mode", "bypassPermissions") or "").strip()
+        cls._permission_mode = str(config.get("permission_mode", "bypassPermissions") or "bypassPermissions")
         cls._model = str(config.get("model", "") or "").strip()
         cls._effort = str(config.get("effort", "") or "").strip()
+
+        sys_prompt = str(config.get("append_system_prompt", "") or "").strip()
+        sys_prompt_file = os.path.expanduser(str(config.get("append_system_prompt_file", "") or "").strip())
+        if not sys_prompt and sys_prompt_file and os.path.isfile(sys_prompt_file):
+            try:
+                with open(sys_prompt_file, "r", encoding="utf-8") as f:
+                    sys_prompt = f.read().strip()
+            except Exception as exc:
+                logger.warning(f"[Claude] Failed to read append_system_prompt_file: {exc}")
+        cls._append_system_prompt = sys_prompt
+
         raw_extra = config.get("extra_args", [])
         cls._extra_args = [str(x) for x in raw_extra] if isinstance(raw_extra, list) else []
         cls._session_key = str(
@@ -488,21 +721,53 @@ class ClaudeManager:
             or "agent:butler:open-xiaoai-bridge"
         )
         cls._response_timeout = int(config.get("response_timeout", 300))
+
         raw_reset = config.get("reset_keywords", ["开启新对话", "新开对话", "重置对话"])
         cls._reset_keywords = (
             [str(k).strip() for k in raw_reset if str(k).strip()]
             if isinstance(raw_reset, list)
-            else []
+            else ["开启新对话", "新开对话", "重置对话"]
         )
 
-        hb = config.get("heartbeat", {}) if isinstance(config.get("heartbeat"), dict) else {}
+        hb = config.get("heartbeat", {}) or {}
+        if not isinstance(hb, dict):
+            hb = {}
         cls._heartbeat_enabled = bool(hb.get("enabled", True))
         cls._heartbeat_interval = max(60, int(hb.get("interval_seconds", 1800)))
+        cls._heartbeat_isolated = bool(hb.get("isolated", True))
+        cls._heartbeat_model = str(hb.get("model", "") or "").strip()
         qh = hb.get("quiet_hours", [23, 8])
         if isinstance(qh, (list, tuple)) and len(qh) == 2:
             cls._heartbeat_quiet_hours = (int(qh[0]), int(qh[1]))
         else:
             cls._heartbeat_quiet_hours = (23, 8)
+
+        ac = config.get("auto_compact", {}) or {}
+        if not isinstance(ac, dict):
+            ac = {}
+        cls._auto_compact_enabled = bool(ac.get("enabled", True))
+        cls._auto_compact_idle_seconds = max(300, int(ac.get("idle_seconds", 3600)))
+        try:
+            cls._auto_compact_threshold_ratio = max(0.2, min(0.9, float(ac.get("threshold_ratio", 0.65))))
+        except (TypeError, ValueError):
+            cls._auto_compact_threshold_ratio = 0.65
+        cls._auto_compact_max_tokens = max(0, int(ac.get("max_tokens", 0) or 0))
+        cls._auto_compact_check_interval = max(60, int(ac.get("check_interval_seconds", 300)))
+        cls._auto_compact_instructions = str(
+            ac.get(
+                "instructions",
+                "保留近期话题、用户偏好和未完成事项，重要事实已记录在 memory/ 目录中。",
+            )
+            or ""
+        ).strip()
+
+        cls._announce_sound_path = os.path.expanduser(
+            str(config.get("announce_sound_path", "") or "").strip()
+        )
+        try:
+            cls._announce_sound_volume = float(config.get("announce_sound_volume", 0.65))
+        except (TypeError, ValueError):
+            cls._announce_sound_volume = 0.65
 
         configured_provider = config.get("tts_provider")
         cls._tts_provider = (
@@ -521,11 +786,18 @@ class ClaudeManager:
         cls._rule_prompt = str(config.get("rule_prompt", "") or "")
         cls._rule_prompt_for_skill = str(config.get("rule_prompt_for_skill", "") or "")
 
+        cls._load_persisted_sessions()
+        persisted_sid = cls._persisted_sessions.get(cls._session_key)
+        cls._seeded_context_tokens = _seed_context_tokens_from_jsonl(cls._cwd, persisted_sid)
+
         if cls._enabled:
             logger.info(
                 f"[Claude] Enabled, cwd={cls._cwd}, model={cls._model or '<default>'}, "
                 f"effort={cls._effort or '<default>'}, perm={cls._permission_mode}, "
-                f"heartbeat={cls._heartbeat_enabled}({cls._heartbeat_interval}s)"
+                f"sys_prompt={'yes' if cls._append_system_prompt else 'no'}, "
+                f"heartbeat={cls._heartbeat_enabled}({cls._heartbeat_interval}s, isolated={cls._heartbeat_isolated}), "
+                f"auto_compact={cls._auto_compact_enabled}(idle>={cls._auto_compact_idle_seconds}s, "
+                f"ratio={cls._auto_compact_threshold_ratio:.0%}, cap={cls._auto_compact_max_tokens or 'none'})"
             )
 
     @classmethod
@@ -565,7 +837,13 @@ class ClaudeManager:
             cls.initialize_from_config()
         if cls._enabled and cls._heartbeat_enabled:
             cls._start_heartbeat_scheduler()
+        if cls._enabled and cls._auto_compact_enabled:
+            cls._start_auto_compact_scheduler()
         return cls._enabled
+
+    # ------------------------------------------------------------------
+    # Heartbeat (isolated ephemeral process by default — zero main-session bloat)
+    # ------------------------------------------------------------------
 
     @classmethod
     def _start_heartbeat_scheduler(cls):
@@ -574,6 +852,7 @@ class ClaudeManager:
         cls._heartbeat_task = asyncio.create_task(cls._heartbeat_loop())
         logger.info(
             f"[Claude] 💓 Heartbeat scheduler started (every {cls._heartbeat_interval}s, "
+            f"isolated={cls._heartbeat_isolated}, "
             f"quiet_hours={cls._heartbeat_quiet_hours[0]:02d}:00-{cls._heartbeat_quiet_hours[1]:02d}:00)"
         )
 
@@ -602,6 +881,85 @@ class ClaudeManager:
         return h >= start_h or h < end_h
 
     @classmethod
+    async def _run_isolated_heartbeat_prompt(cls, prompt: str) -> tuple[str | None, bool]:
+        """Run a one-shot ephemeral Claude process (--no-session-persistence) for heartbeat."""
+        os.makedirs(cls._cwd, exist_ok=True)
+        cmd = [
+            cls._magpie_bin,
+            "claude",
+            "run",
+            "-p",
+            "--no-session-persistence",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--max-turns",
+            "4",
+        ]
+        if cls._permission_mode:
+            cmd.extend(["--permission-mode", cls._permission_mode])
+        hb_model = cls._heartbeat_model or cls._model
+        if hb_model:
+            cmd.extend(["--model", hb_model])
+        if cls._effort:
+            cmd.extend(["--effort", cls._effort])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=cls._cwd,
+            env=_build_claude_env(cls._magpie_addr),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=_STREAM_READER_LIMIT,
+        )
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(prompt.encode("utf-8")),
+                timeout=90,
+            )
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            raise TimeoutError("Isolated heartbeat process timed out after 90s")
+
+        assistant_chunks: list[str] = []
+        final_text: str | None = None
+        is_error = False
+        for raw in stdout_bytes.decode("utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            t = ev.get("type")
+            if t == "assistant" and ev.get("parent_tool_use_id") is None:
+                msg = ev.get("message")
+                if isinstance(msg, dict):
+                    for block in msg.get("content") or []:
+                        if isinstance(block, dict) and block.get("type") == "text":
+                            txt = block.get("text", "")
+                            if txt:
+                                assistant_chunks.append(txt)
+            elif t == "result":
+                is_error = bool(ev.get("is_error"))
+                res = ev.get("result")
+                if isinstance(res, str) and res.strip():
+                    final_text = res.strip()
+                else:
+                    final_text = "".join(assistant_chunks).strip() or None
+
+        if final_text is None and proc.returncode not in (0, None):
+            err_tail = stderr_bytes.decode("utf-8", errors="replace").strip()[-300:]
+            raise RuntimeError(f"Isolated heartbeat rc={proc.returncode}: {err_tail}")
+        return final_text, is_error
+
+    @classmethod
     async def trigger_heartbeat(
         cls,
         *,
@@ -609,10 +967,11 @@ class ClaudeManager:
         extra_context: str = "",
         speak: bool = True,
     ) -> dict[str, Any]:
-        """Send a heartbeat tick to the main Claude butler session.
+        """Run a heartbeat check.
 
-        Claude may reply `HEARTBEAT_OK` to stay silent, or reply with a short
-        spoken reminder which will be announced via the XiaoAI speaker.
+        When `heartbeat.isolated` is True (default), runs in an ephemeral
+        `--no-session-persistence` subprocess so main conversation context is
+        never bloated by periodic `HEARTBEAT_OK` turns.
         """
         if not cls._initialized:
             cls.initialize_from_config()
@@ -620,24 +979,23 @@ class ClaudeManager:
             return {"ok": False, "error": "Claude backend disabled"}
 
         session_key = cls._session_key
-        session_proc = cls._get_or_create_process(session_key)
+        main_proc = cls._processes.get(session_key)
 
-        if session_proc.active_turn_future and not session_proc.active_turn_future.done():
+        if main_proc and main_proc.active_turn_future and not main_proc.active_turn_future.done():
             logger.info("[Claude] 💓 Heartbeat skipped (foreground turn active)")
             return {"ok": True, "skipped": True, "reason": "foreground_turn_active"}
-        if session_proc.active_heartbeat_future and not session_proc.active_heartbeat_future.done():
-            return {"ok": True, "skipped": True, "reason": "heartbeat_already_running"}
 
         now = datetime.datetime.now()
         quiet = cls._is_in_quiet_hours(now)
         weekday_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
         time_str = f"{now.strftime('%Y-%m-%d %H:%M')}（{weekday_names[now.weekday()]}）"
+        active_tasks = main_proc.active_tasks if main_proc else {}
         tasks_summary = (
             "无"
-            if not session_proc.active_tasks
+            if not active_tasks
             else "；".join(
                 f"{t.get('description') or tid}({t.get('status')})"
-                for tid, t in session_proc.active_tasks.items()
+                for tid, t in active_tasks.items()
             )
         )
         quiet_hint = (
@@ -657,16 +1015,24 @@ class ClaudeManager:
             "- 如果确实有重要到期提醒或异常需要立即告知，请先在 memory/ 中标记已提醒避免重复，然后用 1 到 2 句自然简短的中文口语直接输出要播报的内容（不要 Markdown）。"
         )
 
-        logger.info(f"[Claude] 💓 Triggering heartbeat (reason={reason}, quiet={quiet})")
+        logger.info(
+            f"[Claude] 💓 Triggering heartbeat (reason={reason}, quiet={quiet}, isolated={cls._heartbeat_isolated})"
+        )
         try:
-            await cls._ensure_process(session_proc)
-            loop = asyncio.get_running_loop()
-            hb_future = loop.create_future()
-            session_proc.active_heartbeat_future = hb_future
-            session_proc._pending_heartbeat = True
-            await session_proc.write_user_message(prompt)
+            if cls._heartbeat_isolated:
+                reply, is_error = await cls._run_isolated_heartbeat_prompt(prompt)
+            else:
+                session_proc = cls._get_or_create_process(session_key)
+                if session_proc.active_heartbeat_future and not session_proc.active_heartbeat_future.done():
+                    return {"ok": True, "skipped": True, "reason": "heartbeat_already_running"}
+                await cls._ensure_process(session_proc)
+                loop = asyncio.get_running_loop()
+                hb_future = loop.create_future()
+                session_proc.active_heartbeat_future = hb_future
+                session_proc._pending_heartbeat = True
+                await session_proc.write_user_message(prompt)
+                reply, _sid, is_error = await asyncio.wait_for(hb_future, timeout=90)
 
-            reply, _sid, is_error = await asyncio.wait_for(hb_future, timeout=90)
             silent = is_error or _is_silent_reply(reply)
             cls._last_heartbeat_at = now.isoformat(timespec="seconds")
             cls._last_heartbeat_silent = silent
@@ -681,16 +1047,181 @@ class ClaudeManager:
 
             return {
                 "ok": True,
+                "isolated": cls._heartbeat_isolated,
                 "silent": silent,
                 "reply": reply,
                 "quiet_hours": quiet,
                 "timestamp": cls._last_heartbeat_at,
             }
         except Exception as exc:
-            session_proc.active_heartbeat_future = None
-            session_proc._pending_heartbeat = False
+            if main_proc and not cls._heartbeat_isolated:
+                main_proc.active_heartbeat_future = None
+                main_proc._pending_heartbeat = False
             logger.warning(f"[Claude] Heartbeat failed: {type(exc).__name__}: {exc}")
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # ------------------------------------------------------------------
+    # Adaptive idle auto-compact (tracks live model contextWindow: 1M / 200K / ...)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _compute_compact_threshold(cls, context_window: int) -> int:
+        window = context_window if context_window > 0 else 200_000
+        ratio_limit = int(window * cls._auto_compact_threshold_ratio)
+        if cls._auto_compact_max_tokens > 0:
+            return min(ratio_limit, cls._auto_compact_max_tokens)
+        return ratio_limit
+
+    @classmethod
+    def _start_auto_compact_scheduler(cls):
+        if cls._auto_compact_task and not cls._auto_compact_task.done():
+            return
+        cls._auto_compact_task = asyncio.create_task(cls._auto_compact_loop())
+        logger.info(
+            f"[Claude] 🗜️ Idle auto-compact scheduler started "
+            f"(check every {cls._auto_compact_check_interval}s, "
+            f"idle>={cls._auto_compact_idle_seconds}s, ratio={cls._auto_compact_threshold_ratio:.0%})"
+        )
+
+    @classmethod
+    async def _auto_compact_loop(cls):
+        try:
+            while cls._enabled and cls._auto_compact_enabled:
+                await asyncio.sleep(cls._auto_compact_check_interval)
+                if not cls._enabled or not cls._auto_compact_enabled:
+                    break
+                try:
+                    await cls.trigger_compact(reason="idle_auto", force=False)
+                except Exception as exc:
+                    logger.warning(f"[Claude] Idle auto-compact check error: {exc}")
+        except asyncio.CancelledError:
+            logger.debug("[Claude] Auto-compact scheduler stopped")
+
+    @classmethod
+    async def trigger_compact(
+        cls,
+        *,
+        reason: str = "manual",
+        force: bool = False,
+        instructions: str = "",
+    ) -> dict[str, Any]:
+        """Silently compact the main Claude session when idle and over threshold (or forced)."""
+        if not cls._initialized:
+            cls.initialize_from_config()
+        if not cls._enabled:
+            return {"ok": False, "error": "Claude backend disabled"}
+
+        session_key = cls._session_key
+        proc = cls._processes.get(session_key)
+        if not proc or not proc.is_running():
+            if not force:
+                return {"ok": True, "skipped": True, "reason": "process_not_running"}
+            proc = cls._get_or_create_process(session_key)
+            await cls._ensure_process(proc)
+
+        if proc.is_busy or proc.is_compacting or proc.active_tasks:
+            return {"ok": True, "skipped": True, "reason": "session_busy"}
+        if proc.active_turn_future and not proc.active_turn_future.done():
+            return {"ok": True, "skipped": True, "reason": "foreground_turn_active"}
+        if proc.active_compact_future and not proc.active_compact_future.done():
+            return {"ok": True, "skipped": True, "reason": "compact_already_running"}
+
+        now_ts = time.time()
+        idle_sec = int(now_ts - proc.last_user_activity_ts) if proc.last_user_activity_ts > 0 else 0
+        threshold = cls._compute_compact_threshold(proc.context_window)
+
+        if not force:
+            if proc.last_user_activity_ts <= 0 or idle_sec < cls._auto_compact_idle_seconds:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "not_idle_enough",
+                    "idle_seconds": idle_sec,
+                    "required_idle_seconds": cls._auto_compact_idle_seconds,
+                }
+            if proc.context_tokens < threshold:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "below_threshold",
+                    "context_tokens": proc.context_tokens,
+                    "threshold": threshold,
+                }
+
+        focus = (instructions or cls._auto_compact_instructions).strip()
+        cmd_text = f"/compact {focus}" if focus else "/compact"
+        pre_tokens = proc.context_tokens
+        logger.info(
+            f"[Claude] 🗜️ Triggering silent compact (reason={reason}, force={force}, "
+            f"tokens={pre_tokens}, window={proc.context_window or 'unknown'}, idle={idle_sec}s)"
+        )
+        loop = asyncio.get_running_loop()
+        compact_future = loop.create_future()
+        proc.active_compact_future = compact_future
+        proc._pending_compact = True
+        try:
+            await proc.write_user_message(cmd_text)
+            reply, _sid, is_error = await asyncio.wait_for(compact_future, timeout=180)
+            proc.last_compact_at = datetime.datetime.now().isoformat(timespec="seconds")
+            logger.info(
+                f"[Claude] 🗜️ Silent compact finished (error={is_error}, "
+                f"pre_tokens={pre_tokens}, post_tokens={proc.context_tokens})"
+            )
+            return {
+                "ok": not is_error,
+                "reason": reason,
+                "pre_tokens": pre_tokens,
+                "post_tokens": proc.context_tokens,
+                "context_window": proc.context_window,
+                "reply": reply,
+                "timestamp": proc.last_compact_at,
+            }
+        except Exception as exc:
+            proc.active_compact_future = None
+            proc._pending_compact = False
+            logger.warning(f"[Claude] Silent compact failed: {type(exc).__name__}: {exc}")
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    @classmethod
+    async def _handle_compacting_started(cls, session_key: str):
+        """Reassure the user concisely if auto-compact triggers mid-foreground voice turn."""
+        from core.ref import get_speaker
+
+        speaker = get_speaker()
+        if not speaker:
+            return
+        logger.info("[Claude] 🗣️ Mid-turn auto-compact detected -> speaking brief reassurance")
+        async with cls._get_tts_lock():
+            try:
+                await open_xiaoai_server.stop_playing()
+            except Exception:
+                pass
+            try:
+                await speaker.run_shell(
+                    "/bin/shut_led 2 2>/dev/null; /bin/show_led 3 2>/dev/null; "
+                    'ubus -t 1 call mic_audio set_event \'{"event":1,"value":2}\' >/dev/null 2>&1',
+                    timeout=2000,
+                )
+                await cls._play_response_with_tts(
+                    "记忆有点满，我先整理一下，马上回你",
+                    tts_speaker=cls.get_tts_speaker_for_session_key(session_key),
+                )
+            except Exception as exc:
+                logger.debug(f"[Claude] Mid-turn compact reassurance error: {exc}")
+            finally:
+                proc = cls._processes.get(session_key)
+                if proc and proc.is_busy:
+                    try:
+                        await speaker.run_shell(
+                            "/bin/shut_led 3 2>/dev/null; /bin/show_led 2 2>/dev/null",
+                            timeout=2000,
+                        )
+                    except Exception:
+                        pass
+
+    # ------------------------------------------------------------------
+    # Async background task completion & proactive speaker announcements
+    # ------------------------------------------------------------------
 
     @classmethod
     async def _handle_unsolicited_result(
@@ -712,14 +1243,39 @@ class ClaudeManager:
 
     @classmethod
     async def _announce_proactively(cls, text: str, session_key: str | None = None):
-        """Speak an unsolicited update (subagent result or heartbeat alert) safely."""
+        """Speak an unsolicited update (subagent result or heartbeat alert) gently with soft chime + LED 3."""
         from core.ref import get_speaker
 
         speaker = get_speaker()
         async with cls._get_tts_lock():
             try:
+                try:
+                    await open_xiaoai_server.stop_playing()
+                except Exception:
+                    pass
+
+                # Play gentle pre-announcement chime ("咚") so unexpected voice isn't startling
+                pcm = cls._get_announce_pcm()
+                if speaker and pcm:
+                    try:
+                        await speaker.play(buffer=pcm)
+                        await asyncio.sleep(len(pcm) / _PCM_BYTES_PER_SEC + 0.08)
+                    except Exception as exc:
+                        logger.debug(f"[Claude] Announce chime error: {exc}")
+                    finally:
+                        try:
+                            await open_xiaoai_server.stop_playing()
+                        except Exception:
+                            pass
+
                 if speaker:
-                    await speaker.run_shell("/bin/show_led 3 2>/dev/null", timeout=2000)
+                    await speaker.run_shell(
+                        "/bin/shut_led 41 2>/dev/null; /bin/shut_led 13 2>/dev/null; "
+                        "/bin/shut_led 2 2>/dev/null; /bin/shut_led 9 2>/dev/null; "
+                        "/bin/show_led 3 2>/dev/null; "
+                        'ubus -t 1 call mic_audio set_event \'{"event":1,"value":2}\' >/dev/null 2>&1',
+                        timeout=2000,
+                    )
                 await cls._play_response_with_tts(
                     text,
                     tts_speaker=cls.get_tts_speaker_for_session_key(session_key),
@@ -735,9 +1291,11 @@ class ClaudeManager:
 
     @classmethod
     async def close(cls):
-        if cls._heartbeat_task and not cls._heartbeat_task.done():
-            cls._heartbeat_task.cancel()
+        for bg_task in (cls._heartbeat_task, cls._auto_compact_task):
+            if bg_task and not bg_task.done():
+                bg_task.cancel()
         cls._heartbeat_task = None
+        cls._auto_compact_task = None
 
         for waiter in list(cls._response_events.values()):
             if not waiter.done():
@@ -770,12 +1328,23 @@ class ClaudeManager:
     @classmethod
     def get_status(cls) -> dict[str, Any]:
         proc = cls._processes.get(cls._session_key)
+        ctx_tokens = proc.context_tokens if proc and proc.context_tokens > 0 else cls._seeded_context_tokens
+        ctx_window = proc.context_window if proc else 0
+        effective_threshold = cls._compute_compact_threshold(ctx_window)
+        usage_pct = round(ctx_tokens * 100.0 / ctx_window, 1) if ctx_window > 0 else None
+        idle_seconds = (
+            int(time.time() - proc.last_user_activity_ts)
+            if proc and proc.last_user_activity_ts > 0
+            else None
+        )
         return {
             "enabled": cls._enabled,
             "session_key": cls._session_key,
             "model": cls._model,
+            "active_model": proc.model_active if proc else None,
             "effort": cls._effort,
             "permission_mode": cls._permission_mode,
+            "append_system_prompt_chars": len(cls._append_system_prompt),
             "process_running": bool(proc and proc.is_running()),
             "is_busy": bool(proc and proc.is_busy),
             "session_id": (
@@ -783,8 +1352,24 @@ class ClaudeManager:
                 or cls._persisted_sessions.get(cls._session_key)
             ),
             "active_tasks": list(proc.active_tasks.values()) if proc else [],
+            "context": {
+                "tokens": ctx_tokens,
+                "window": ctx_window or None,
+                "usage_pct": usage_pct,
+                "compact_threshold": effective_threshold,
+                "is_compacting": bool(proc and proc.is_compacting),
+                "last_compact_at": proc.last_compact_at if proc else None,
+                "idle_seconds": idle_seconds,
+            },
+            "auto_compact": {
+                "enabled": cls._auto_compact_enabled,
+                "idle_seconds": cls._auto_compact_idle_seconds,
+                "threshold_ratio": cls._auto_compact_threshold_ratio,
+                "max_tokens": cls._auto_compact_max_tokens,
+            },
             "heartbeat": {
                 "enabled": cls._heartbeat_enabled,
+                "isolated": cls._heartbeat_isolated,
                 "interval_seconds": cls._heartbeat_interval,
                 "quiet_hours": list(cls._heartbeat_quiet_hours),
                 "last_at": cls._last_heartbeat_at,
@@ -794,42 +1379,25 @@ class ClaudeManager:
         }
 
     @classmethod
-    async def reset_session(cls, session_key: str | None = None):
-        target_key = session_key or cls._session_key
-        proc = cls._processes.pop(target_key, None)
-        if proc:
-            await proc.stop()
-        if target_key in cls._persisted_sessions:
-            cls._persisted_sessions.pop(target_key, None)
-            cls._save_persisted_sessions()
-        logger.info(f"[Claude] Session reset: {target_key}")
-
-    @classmethod
-    def get_tts_speaker_for_session_key(cls, session_key: str | None = None) -> str | None:
-        target_session_key = session_key or cls._session_key
-        return cls._session_tts_speakers.get(target_session_key) or cls._tts_speaker
-
-    @classmethod
     def is_busy(cls, session_key: str | None = None) -> bool:
-        target_key = session_key or cls._session_key
-        proc = cls._processes.get(target_key)
+        key = session_key or cls._session_key
+        proc = cls._processes.get(key)
         return bool(proc and proc.is_running() and proc.is_busy)
 
     @classmethod
     def detach_foreground_waiter(cls, session_key: str | None = None):
-        """Detach foreground turn waiter without killing Claude (e.g. XiaoAI took over speaker)."""
-        target_key = session_key or cls._session_key
-        proc = cls._processes.get(target_key)
+        """Detach foreground turn waiter without killing Claude's thinking or background subagents."""
+        key = session_key or cls._session_key
+        proc = cls._processes.get(key)
         if proc and proc.active_turn_future and not proc.active_turn_future.done():
             proc.active_turn_future.cancel()
             proc.active_turn_future = None
-            logger.info(f"[Claude] Detached foreground waiter for {target_key}; Claude continues running")
 
     @classmethod
-    async def wait_active_turn(cls, session_key: str | None = None, timeout: float | None = None) -> str | None:
-        """Attach to an already-running Claude turn and wait for its result."""
-        target_key = session_key or cls._session_key
-        proc = cls._processes.get(target_key)
+    async def wait_active_turn(cls, session_key: str | None = None) -> str | None:
+        """Attach to an already running Claude turn (e.g. right after Steer) and await its reply."""
+        key = session_key or cls._session_key
+        proc = cls._processes.get(key)
         if not proc or not proc.is_running():
             return None
         loop = asyncio.get_running_loop()
@@ -839,80 +1407,103 @@ class ClaudeManager:
             fut = loop.create_future()
             proc.active_turn_future = fut
         try:
-            reply, sid, _is_error = await asyncio.wait_for(
-                fut, timeout=timeout or cls._response_timeout
-            )
+            reply, sid, _is_error = await asyncio.wait_for(fut, timeout=cls._response_timeout)
             if sid:
-                cls._on_session_id(target_key, sid)
-            if reply:
-                logger.ai_response(reply, module=f"Claude({target_key})")
+                cls._on_session_id(key, sid)
             return reply
-        except asyncio.CancelledError:
-            if proc.active_turn_future is fut:
-                proc.active_turn_future = None
-            raise
         except asyncio.TimeoutError:
             if proc.active_turn_future is fut:
                 proc.active_turn_future = None
             return "这个任务耗时比较长，我先放在后台继续跑，完成后再主动提醒你。"
+        except asyncio.CancelledError:
+            if proc.active_turn_future is fut:
+                proc.active_turn_future = None
+            return None
 
     @classmethod
     async def steer(cls, text: str, session_key: str | None = None) -> bool:
-        """Non-destructively inject a new user message into an active Claude session."""
+        """Inject a non-destructive steer message into stdin while Claude is thinking/working."""
         if not cls._initialized:
             cls.initialize_from_config()
         if not cls._enabled:
             return False
-        target_key = session_key or cls._session_key
-        session_proc = cls._get_or_create_process(target_key)
-        await cls._ensure_process(session_proc)
-
-        full_text = text.strip()
-        if cls._rule_prompt and cls._rule_prompt not in full_text:
-            full_text = full_text + "\n" + cls._rule_prompt
-        logger.user_speech(f"[Steer] {text.strip()}", module=f"Claude({target_key})")
-        await session_proc.write_user_message(full_text)
+        key = session_key or cls._session_key
+        proc = cls._get_or_create_process(key)
+        await cls._ensure_process(proc)
+        proc.last_user_activity_ts = time.time()
+        steered = f"[用户中途补充/调整] {text.strip()}"
+        logger.user_speech(f"[Steer] {text}", module=f"Claude({key})")
+        await proc.write_user_message(steered)
         return True
 
     @classmethod
-    async def send(cls, text: str, wait_response: bool = False) -> str | None:
-        run_id = await cls._send_and_track(text)
-        if run_id is None:
-            return None
-        if not wait_response:
-            asyncio.create_task(cls._wait_response(run_id))
-            return run_id
-        try:
-            return await cls._wait_response(run_id)
-        finally:
-            cls._response_tts_speakers.pop(run_id, None)
+    async def reset_session(cls, session_key: str | None = None):
+        key = session_key or cls._session_key
+        proc = cls._processes.pop(key, None)
+        if proc:
+            await proc.stop()
+        cls._persisted_sessions.pop(key, None)
+        cls._seeded_context_tokens = 0
+        cls._save_persisted_sessions()
+        logger.info(f"[Claude] Reset session for key={key}")
 
     @classmethod
-    async def send_and_play_reply(cls, text: str, wait_response: bool = False) -> str | None:
-        run_id = await cls._send_and_track(text)
-        if run_id is None:
-            return None
-        if not wait_response:
-            asyncio.create_task(cls._wait_and_play_response(run_id))
-            return run_id
-        try:
-            response_text = await cls._wait_response(run_id)
-            if response_text and not _is_silent_reply(response_text):
-                async with cls._get_tts_lock():
-                    await cls._play_response_with_tts(
-                        response_text,
-                        tts_speaker=cls._response_tts_speakers.get(run_id),
-                    )
-            return response_text
-        finally:
-            cls._response_tts_speakers.pop(run_id, None)
+    def get_tts_speaker_for_session_key(cls, session_key: str | None = None) -> str:
+        key = (session_key or cls._session_key or "").strip()
+        if key and key in cls._session_tts_speakers:
+            return cls._session_tts_speakers[key]
+        return cls._tts_speaker
+
+    @classmethod
+    async def send(
+        cls,
+        text: str,
+        wait_response: bool = False,
+        for_skill: bool = False,
+    ) -> str | bool | None:
+        if not cls._initialized:
+            cls.initialize_from_config()
+        if not cls._enabled:
+            logger.warning("[Claude] Disabled, cannot send message")
+            return False
+
+        full_text = text
+        prompt = cls._rule_prompt_for_skill if for_skill else cls._rule_prompt
+        if prompt:
+            full_text = text + "\n" + prompt
+
+        if wait_response:
+            run_id = await cls._send_and_track(full_text)
+            if not run_id:
+                return None
+            return await cls._wait_response(run_id)
+
+        run_id = await cls._send_and_track(full_text)
+        return bool(run_id)
+
+    @classmethod
+    async def send_and_play_reply(cls, text: str) -> bool:
+        if not cls._initialized:
+            cls.initialize_from_config()
+        if not cls._enabled:
+            logger.warning("[Claude] Disabled, cannot send message")
+            return False
+
+        full_text = text
+        if cls._rule_prompt:
+            full_text = text + "\n" + cls._rule_prompt
+        run_id = await cls._send_and_track(full_text)
+        if not run_id:
+            return False
+        asyncio.create_task(cls._wait_and_play_response(run_id))
+        return True
 
     @classmethod
     async def _send_and_track(cls, text: str) -> str | None:
         if not cls._initialized:
             cls.initialize_from_config()
         if not cls._enabled:
-            logger.warning("[Claude] send called but backend is disabled")
+            logger.warning("[Claude] Disabled")
             return None
 
         run_id = str(uuid.uuid4())
@@ -956,6 +1547,7 @@ class ClaudeManager:
                 session_key,
                 on_session_id=cls._on_session_id,
                 on_unsolicited_result=cls._handle_unsolicited_result,
+                on_compacting_started=cls._handle_compacting_started,
             )
             cls._processes[session_key] = proc
         return proc
@@ -975,6 +1567,7 @@ class ClaudeManager:
             permission_mode=cls._permission_mode,
             model=cls._model,
             effort=cls._effort,
+            append_system_prompt=cls._append_system_prompt,
             extra_args=cls._extra_args,
             resume_session_id=resume_id,
         )
@@ -991,7 +1584,9 @@ class ClaudeManager:
                 return
 
             session_proc = cls._get_or_create_process(session_key)
+            session_proc.last_user_activity_ts = time.time()
             response_text = await cls._ask_with_recovery(session_proc, text)
+            session_proc.last_user_activity_ts = time.time()
             if response_text:
                 cls._response_texts[run_id] = response_text
                 logger.ai_response(response_text, module=f"Claude({session_key})")

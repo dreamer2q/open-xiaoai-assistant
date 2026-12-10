@@ -46,6 +46,7 @@ class APIServer:
         self.app.router.add_get("/api/claude/status", self.handle_claude_status)
         self.app.router.add_post("/api/claude/heartbeat", self.handle_claude_heartbeat)
         self.app.router.add_post("/api/claude/steer", self.handle_claude_steer)
+        self.app.router.add_post("/api/claude/compact", self.handle_claude_compact)
 
     def _create_background_task(
         self,
@@ -661,3 +662,22 @@ class APIServer:
             return web.json_response({"success": False, "error": "text is required"}, status=400)
         ok = await ClaudeManager.steer(text)
         return web.json_response({"success": ok, "data": {"steered": ok, "text": text}})
+
+    async def handle_claude_compact(self, request: web.Request) -> web.Response:
+        """POST /api/claude/compact - Trigger a silent context compact on the Claude butler session."""
+        from core.claude import ClaudeManager
+
+        body = {}
+        if request.can_read_body:
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+        force = bool(body.get("force", True))
+        instructions = str(body.get("instructions", "") or "")
+        result = await ClaudeManager.trigger_compact(
+            reason="manual",
+            force=force,
+            instructions=instructions,
+        )
+        return web.json_response({"success": bool(result.get("ok")), "data": result})
