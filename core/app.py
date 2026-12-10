@@ -26,6 +26,7 @@ from core.services.protocols.typing import (
 from core.openclaw import OpenClawManager
 from core.openai import OpenAIManager
 from core.qwenpaw import QwenPawManager
+from core.claude import ClaudeManager
 from core.services.api_server import APIServer
 
 
@@ -41,6 +42,7 @@ class MainApp:
         enable_openclaw: bool = False,
         enable_openai: bool = False,
         enable_qwenpaw: bool = False,
+        enable_claude: bool = False,
     ):
         """Get singleton instance.
 
@@ -55,6 +57,7 @@ class MainApp:
                 enable_openclaw=enable_openclaw,
                 enable_openai=enable_openai,
                 enable_qwenpaw=enable_qwenpaw,
+                enable_claude=enable_claude,
             )
         return cls._instance
 
@@ -64,6 +67,7 @@ class MainApp:
         enable_openclaw: bool = False,
         enable_openai: bool = False,
         enable_qwenpaw: bool = False,
+        enable_claude: bool = False,
     ):
         """Initialize the main application.
 
@@ -84,6 +88,7 @@ class MainApp:
         self._enable_openclaw = enable_openclaw
         self._enable_openai = enable_openai
         self._enable_qwenpaw = enable_qwenpaw
+        self._enable_claude = enable_claude
 
         # Device state
         self.device_state = DeviceState.IDLE
@@ -162,6 +167,12 @@ class MainApp:
                 == "local_asr"
             ):
                 local_asr_backends.append("QwenPaw")
+            if (
+                self._enable_claude
+                and self.config.get_app_config("claude.input_mode", "local_asr")
+                == "local_asr"
+            ):
+                local_asr_backends.append("Claude")
             if local_asr_backends:
                 raise RuntimeError(
                     "Audio input is disabled (AUDIO_INPUT_ENABLE=false) but "
@@ -200,6 +211,9 @@ class MainApp:
         if self._enable_qwenpaw:
             QwenPawManager.initialize_from_config()
             asyncio.run_coroutine_threadsafe(QwenPawManager.connect(), self.loop)
+        if self._enable_claude:
+            ClaudeManager.initialize_from_config()
+            asyncio.run_coroutine_threadsafe(ClaudeManager.connect(), self.loop)
 
         # Start API Server if enabled
         if self._enable_api_server:
@@ -219,6 +233,7 @@ class MainApp:
             or self._enable_openclaw
             or self._enable_openai
             or self._enable_qwenpaw
+            or self._enable_claude
         ):
             # Check audio input via env var (same as Rust), default True
             # Supports: "true"/"false", "1"/"0", "yes"/"no", "on"/"off"
@@ -252,6 +267,13 @@ class MainApp:
                     self._enable_qwenpaw
                     and self.config.get_app_config(
                         "qwenpaw.input_mode", "local_asr"
+                    )
+                    == "local_asr"
+                )
+                or (
+                    self._enable_claude
+                    and self.config.get_app_config(
+                        "claude.input_mode", "local_asr"
                     )
                     == "local_asr"
                 )
@@ -390,6 +412,10 @@ class MainApp:
             asyncio.run_coroutine_threadsafe(
                 QwenPawManager.close(), self.loop
             )
+        if ClaudeManager.is_enabled():
+            asyncio.run_coroutine_threadsafe(
+                ClaudeManager.close(), self.loop
+            )
 
         if self.loop and self.loop.is_running():
             self.loop.call_soon_threadsafe(self.loop.stop)
@@ -515,3 +541,36 @@ class MainApp:
     def set_qwenpaw_session_key(self, session_key: str):
         """Override the QwenPaw session key at runtime."""
         QwenPawManager.set_session_key(session_key)
+
+    async def send_to_claude(self, text: str, wait_response: bool = False) -> str | None:
+        """Send message to Claude Code."""
+        try:
+            full_text = text
+            if ClaudeManager._rule_prompt_for_skill:
+                full_text = text + "\n" + ClaudeManager._rule_prompt_for_skill
+            return await ClaudeManager.send(full_text, wait_response=wait_response)
+        except Exception as e:
+            logger.error(f"[MainApp] 发送消息到 Claude 失败: {type(e).__name__}: {e}")
+            return None
+
+    async def send_to_claude_and_play_reply(
+        self,
+        text: str,
+        wait_response: bool = False,
+    ) -> str | None:
+        """Send message to Claude Code and play the reply."""
+        try:
+            full_text = text
+            if ClaudeManager._rule_prompt:
+                full_text = text + "\n" + ClaudeManager._rule_prompt
+            return await ClaudeManager.send_and_play_reply(
+                full_text,
+                wait_response=wait_response,
+            )
+        except Exception as e:
+            logger.error(f"[MainApp] 发送消息到 Claude 失败: {type(e).__name__}: {e}")
+            return None
+
+    def set_claude_session_key(self, session_key: str):
+        """Override the Claude Code session key at runtime."""
+        ClaudeManager.set_session_key(session_key)

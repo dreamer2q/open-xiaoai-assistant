@@ -42,6 +42,10 @@ class APIServer:
         # TTS endpoints
         self.app.router.add_post("/api/tts/doubao", self.handle_tts_doubao)
         self.app.router.add_get("/api/tts/doubao_voices", self.handle_tts_voices)
+        # Claude butler endpoints
+        self.app.router.add_get("/api/claude/status", self.handle_claude_status)
+        self.app.router.add_post("/api/claude/heartbeat", self.handle_claude_heartbeat)
+        self.app.router.add_post("/api/claude/steer", self.handle_claude_steer)
 
     def _create_background_task(
         self,
@@ -617,3 +621,43 @@ class APIServer:
                 {"success": False, "error": str(e)},
                 status=500
             )
+
+    async def handle_claude_status(self, request: web.Request) -> web.Response:
+        """GET /api/claude/status - Return Claude butler session, active tasks, and heartbeat state."""
+        from core.claude import ClaudeManager
+
+        return web.json_response({"success": True, "data": ClaudeManager.get_status()})
+
+    async def handle_claude_heartbeat(self, request: web.Request) -> web.Response:
+        """POST /api/claude/heartbeat - Manually trigger a Claude butler heartbeat check."""
+        from core.claude import ClaudeManager
+
+        body = {}
+        if request.can_read_body:
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+        reason = str(body.get("reason", "manual") or "manual")
+        extra_context = str(body.get("extra_context", "") or "")
+        speak = bool(body.get("speak", True))
+        result = await ClaudeManager.trigger_heartbeat(
+            reason=reason,
+            extra_context=extra_context,
+            speak=speak,
+        )
+        return web.json_response({"success": bool(result.get("ok")), "data": result})
+
+    async def handle_claude_steer(self, request: web.Request) -> web.Response:
+        """POST /api/claude/steer - Inject a non-destructive steer message into the active Claude session."""
+        from core.claude import ClaudeManager
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON body"}, status=400)
+        text = str(body.get("text", "") or "").strip()
+        if not text:
+            return web.json_response({"success": False, "error": "text is required"}, status=400)
+        ok = await ClaudeManager.steer(text)
+        return web.json_response({"success": ok, "data": {"steered": ok, "text": text}})

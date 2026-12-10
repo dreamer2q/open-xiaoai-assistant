@@ -69,12 +69,29 @@ class SpeakerManager:
             return get_xiaoai().on_output_data(buffer)
 
         if blocking:
-            command = (
-                f"miplayer -f '{url}'"
-                if url
-                else f"/usr/sbin/tts_play.sh '{text.replace("'", "'\\''") or '你好'}'"
-            )
+            if url:
+                command = f"miplayer -f '{url}'"
+            else:
+                safe_text = (
+                    (text or "你好")
+                    .replace("\\", "")
+                    .replace('"', "")
+                    .replace("\r", " ")
+                    .replace("\n", " ")
+                )
+                safe_text = " ".join(safe_text.split()).lstrip("-") or "你好"
+                escaped_text = safe_text.replace("'", "'\\''")
+                command = f"killall tts_play.sh miplayer 2>/dev/null; /usr/sbin/tts_play.sh '{escaped_text}'"
+            try:
+                await open_xiaoai_server.stop_playing()
+            except Exception:
+                pass
             res = await self.run_shell(command, timeout=timeout)
+            if res.exit_code != 0:
+                logger.warning(
+                    f"[Speaker] blocking play failed (code={res.exit_code}): "
+                    f"{(res.stderr or res.stdout or '').strip()[:200]}"
+                )
             return res.exit_code == 0
 
         if url:

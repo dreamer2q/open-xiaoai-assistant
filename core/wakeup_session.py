@@ -22,6 +22,8 @@ class WakeupSessionManager:
         self._openai_task: asyncio.Task | None = None
         self._qwenpaw_controller = None
         self._qwenpaw_task: asyncio.Task | None = None
+        self._claude_controller = None
+        self._claude_task: asyncio.Task | None = None
         self._xiaozhi_future: asyncio.Future | None = None
 
     def _get_loop(self):
@@ -76,6 +78,10 @@ class WakeupSessionManager:
             self._qwenpaw_controller.stop()
         if self._qwenpaw_task and not self._qwenpaw_task.done():
             loop.call_soon_threadsafe(self._qwenpaw_task.cancel)
+        if self._claude_controller and self._claude_controller.is_active():
+            self._claude_controller.stop()
+        if self._claude_task and not self._claude_task.done():
+            loop.call_soon_threadsafe(self._claude_task.cancel)
 
         asyncio.run_coroutine_threadsafe(self._stop_device_playback(), loop)
 
@@ -118,6 +124,7 @@ class WakeupSessionManager:
             self._openclaw_controller,
             self._openai_controller,
             self._qwenpaw_controller,
+            self._claude_controller,
         ):
             if controller and controller.is_active():
                 return controller.consume_xiaoai_recognize_result(
@@ -128,7 +135,35 @@ class WakeupSessionManager:
                 )
         return False
 
+    def _matches_configured_wakeup(self, text: str) -> bool:
+        lowered = text.strip().lower()
+        if not lowered:
+            return False
+        keywords = self.config.get_app_config("wakeup.keywords", []) or []
+        for kw in keywords:
+            k = str(kw).strip().lower()
+            if k and (k in lowered or lowered in k):
+                return True
+        return False
+
     async def wakeup(self, text, source):
+        # If Claude is currently thinking in an active conversation and user calls Claude again,
+        # route directly to non-destructive Steer without resetting or cancelling the session!
+        if (
+            source == "kws"
+            and self._claude_controller
+            and isinstance(text, str)
+            and self._matches_configured_wakeup(text)
+        ):
+            if self._claude_controller.is_speaking():
+                logger.info(f"[Wakeup] Routing mid-TTS wakeup ({text}) to Claude Barge-in")
+                await self._claude_controller.handle_speaking_barge_in()
+                return
+            if self._claude_controller.is_thinking():
+                logger.info(f"[Wakeup] Routing mid-turn wakeup ({text}) to Claude Steer")
+                await self._claude_controller.handle_steer_wakeup()
+                return
+
         before_wakeup = self.config.get_app_config("wakeup.before_wakeup")
         kws = get_kws()
         logger.debug(f"[Wakeup] Received wakeup request from {source}: {text}")
@@ -150,6 +185,11 @@ class WakeupSessionManager:
             "qwenpaw", {}
         ).get("session_key", "agent:default:open-xiaoai-bridge")
         QwenPawManager._session_key = default_qwenpaw_session_key
+        from core.claude import ClaudeManager
+        default_claude_session_key = self.config.get_app_config(
+            "claude", {}
+        ).get("session_key", "agent:butler:open-xiaoai-bridge")
+        ClaudeManager._session_key = default_claude_session_key
 
         if kws:
             kws.pause()
@@ -171,6 +211,8 @@ class WakeupSessionManager:
             await self._start_openai_conversation()
         elif should_wakeup == "qwenpaw":
             await self._start_qwenpaw_conversation()
+        elif should_wakeup == "claude":
+            await self._start_claude_conversation()
         elif should_wakeup == "xiaozhi":
             self.on_wakeup()
 
@@ -250,6 +292,30 @@ class WakeupSessionManager:
             if kws:
                 kws.resume()
 
+    async def _start_claude_conversation(self):
+        """Start a Claude Code continuous conversation session."""
+        from core.claude_conversation import ClaudeConversationController
+
+        kws = get_kws()
+        if kws:
+            kws.pause()
+        try:
+            self._claude_controller = ClaudeConversationController()
+            self._claude_task = asyncio.create_task(self._claude_controller.start())
+            await self._claude_task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error(
+                f"[Wakeup] Claude conversation failed: {type(exc).__name__}: {exc}",
+                module="Wakeup",
+            )
+        finally:
+            self._claude_controller = None
+            self._claude_task = None
+            if kws:
+                kws.resume()
+
     async def reset_all_sessions(self):
         """Reset all active sessions before starting a new one.
 
@@ -277,6 +343,8 @@ class WakeupSessionManager:
             self._openai_controller.stop()
         if self._qwenpaw_controller and self._qwenpaw_controller.is_active():
             self._qwenpaw_controller.stop()
+        if self._claude_controller and self._claude_controller.is_active():
+            self._claude_controller.stop()
 
         # Stop all audio playback on the device
         await self._stop_device_playback()

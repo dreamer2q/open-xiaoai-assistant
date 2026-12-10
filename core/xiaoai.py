@@ -34,8 +34,12 @@ class XiaoAI:
     _external_wakeup_keywords: set[str] = set()
     _suppressed_dialog_ids: set[str] = set()
     _suppressed_dialog_last_attempt: dict[str, float] = {}
+    _last_suppressed_at: float = 0.0
+    _last_final_dialog_id: str = ""
+    _last_final_at: float = 0.0
     _MAX_SUPPRESSED_DIALOGS = 100
-    _SUPPRESS_RETRY_INTERVAL = 0.35
+    _SUPPRESS_RETRY_INTERVAL = 0.15
+    _TRAILING_WAKE_GUARD_SECONDS = 0.8
 
     @classmethod
     def refresh_runtime_config(cls, *_args):
@@ -91,14 +95,22 @@ class XiaoAI:
             )
 
         now = time.monotonic()
+        cls._last_suppressed_at = now
         last_attempt = cls._suppressed_dialog_last_attempt.get(dialog_id, 0.0)
         if not is_new_dialog and (now - last_attempt) < cls._SUPPRESS_RETRY_INTERVAL:
             return
 
         cls._suppressed_dialog_last_attempt[dialog_id] = now
         try:
+            # Cancel XiaoAI native mediaplayer TTS queue + pause music without killing
+            # our own miplayer/tts_play.sh process.
+            # On OH2P, mphelper pause only pauses media=common (music), NOT native cloud TTS;
+            # mediaplayer player_wakeup start+stop clears mediaplayer TTS immediately.
             await cls.speaker.run_shell(
-                "killall tts_play.sh miplayer 2>/dev/null; mphelper pause"
+                'ubus -t 1 call mediaplayer player_wakeup \'{"action":"start"}\' >/dev/null 2>&1; '
+                'ubus -t 1 call mediaplayer player_wakeup \'{"action":"stop"}\' >/dev/null 2>&1; '
+                'mphelper pause >/dev/null 2>&1',
+                timeout=3000,
             )
             if is_new_dialog:
                 await cls.speaker.wake_up(awake=False)
@@ -167,7 +179,12 @@ class XiaoAI:
             header_name = header.get("name")
 
             if dialog_id and dialog_id in cls._suppressed_dialog_ids:
-                if namespace in {"Nlp", "SpeechSynthesizer", "AudioPlayer"}:
+                if namespace == "SpeechRecognizer":
+                    logger.debug(
+                        f"[XiaoAI] Ignoring trailing SpeechRecognizer event for suppressed dialog: {dialog_id}"
+                    )
+                    return
+                if namespace in {"Nlp", "SpeechSynthesizer", "AudioPlayer", "System", "Template", "Execution"}:
                     await cls._suppress_dialog(
                         dialog_id,
                         f"{namespace}.{header_name}",
@@ -219,12 +236,24 @@ class XiaoAI:
                         return
                     
                     # 只有明确的 is_vad_begin=False 且没有文本时才触发唤醒
-                    # 避免重复触发
+                    # 避免重复触发（OH2P 会在 is_final 后 20-40ms 补发一条同/空 dialog 的收尾空包）
                     if not text and is_vad_begin is False:
+                        now = time.monotonic()
+                        if (
+                            (dialog_id and dialog_id == cls._last_final_dialog_id)
+                            or (now - cls._last_suppressed_at) < cls._TRAILING_WAKE_GUARD_SECONDS
+                            or (now - cls._last_final_at) < cls._TRAILING_WAKE_GUARD_SECONDS
+                        ):
+                            logger.debug(
+                                f"[XiaoAI] Ignoring trailing empty RecognizeResult (dialog_id={dialog_id})"
+                            )
+                            return
                         logger.wakeup("小爱同学", module="XiaoAI")
                         cls.conversation.reset_retries()
                         EventManager.on_interrupt()
                     elif text and is_final and cls._is_external_wakeup_text(text):
+                        cls._last_final_dialog_id = dialog_id
+                        cls._last_final_at = time.monotonic()
                         await cls._suppress_dialog(
                             dialog_id,
                             f"外部唤醒词接管: {text}",
@@ -232,6 +261,8 @@ class XiaoAI:
                         await EventManager.wakeup(text, "kws")
                         return
                     elif text and is_final:
+                        cls._last_final_dialog_id = dialog_id
+                        cls._last_final_at = time.monotonic()
                         logger.info(f"[XiaoAI] 🔥 收到指令: {text}")
                         cls.conversation.reset_retries()
                         await cls.conversation.handle_text_command(

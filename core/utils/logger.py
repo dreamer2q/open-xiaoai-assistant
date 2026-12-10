@@ -119,6 +119,10 @@ class XiaozhiLogger:
           self.info(f"🤖 小智: {text}", module=module)
         elif module.startswith("OpenClaw"):
           self.info(f"🦞 OpenClaw: {text}", module=module)
+        elif module.startswith("Claude"):
+          self.info(f"🤖 Claude: {text}", module=module)
+        else:
+          self.info(f"🤖 {module}: {text}", module=module)
     
     def vad_event(self, event: str, details: str = "", module: str = "VAD"):
         """VAD事件日志"""
