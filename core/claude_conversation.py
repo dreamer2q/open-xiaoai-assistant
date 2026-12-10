@@ -3,6 +3,7 @@
 import array
 import asyncio
 import os
+import re
 import subprocess
 import wave
 
@@ -239,6 +240,28 @@ class ClaudeConversationController(ExternalConversationController):
     # ------------------------------------------------------------------
     # Dynamic wake-word helpers (reads APP_CONFIG["wakeup"]["keywords"])
     # ------------------------------------------------------------------
+
+    def _match_exit_keyword(self, text: str) -> str | None:
+        """Match exit phrases cleanly (case-insensitive, word-boundary for ASCII, short-utterance guarded)."""
+        cleaned = re.sub(r"[，。！？、,.!?~～]+", " ", text).strip()
+        lowered = re.sub(r"\s+", " ", cleaned).lower()
+        compact = lowered.replace(" ", "")
+        if not compact:
+            return None
+        for kw in self.exit_keywords:
+            k = str(kw).strip().lower()
+            if not k:
+                continue
+            is_ascii = all(ord(ch) < 128 for ch in k)
+            if is_ascii:
+                # Exact phrase or standalone word(s) in a short exit utterance (avoids "however", "discover")
+                if lowered == k or (len(lowered) <= len(k) + 8 and re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", lowered)):
+                    return kw
+            else:
+                # Exact match, or contained in a short closing utterance (avoids "帮我停止那个服务")
+                if compact == k or (k in compact and len(compact) <= 8):
+                    return kw
+        return None
 
     def _get_wake_phrases_and_prefixes(self) -> tuple[set[str], list[str]]:
         raw_keywords = ConfigManager.instance().get_app_config("wakeup.keywords", []) or []
@@ -585,10 +608,10 @@ class ClaudeConversationController(ExternalConversationController):
                     text = rest
                 break
 
-        for kw in self.exit_keywords:
-            if kw in text:
-                logger.info(f"Exit keyword: {kw}", module=self.LOG_MODULE)
-                return "exit"
+        matched_exit = self._match_exit_keyword(text)
+        if matched_exit:
+            logger.info(f"Exit keyword: {matched_exit} (utterance={text!r})", module=self.LOG_MODULE)
+            return "exit"
 
         was_barge_in = self._just_barged_in
         self._just_barged_in = False
