@@ -74,12 +74,13 @@ class _VAD:
         self._reset_state()
         self.stream.stop_stream()
 
-    def resume(self, target: str):
-        """恢复VAD检测"""
+    def resume(self, target: str, clear_buffer: bool = True):
+        """恢复VAD检测；speech->silence 切换时传 clear_buffer=False 避免丢首字帧。"""
         self.paused = False
         self.target = target
         self._reset_state()
-        self.stream.clear_input()  # discard stale audio + reset read cursor
+        if clear_buffer:
+            self.stream.clear_input()  # discard stale audio + reset read cursor
         self.stream.start_stream()
 
     def _handle_speech_frame(self, frames):
@@ -103,8 +104,13 @@ class _VAD:
             self.target == "speech"
             and self.speech_count > self.min_speech_duration * self.sample_rate / 1000
         ):
-            self.pause()
+            # Keep stream open during on_speech callback so transitioning directly
+            # into target="silence" drops zero in-flight PCM frames.
+            self.paused = True
+            self._reset_state()
             EventManager.on_speech(speech_bytes)
+            if self.paused:
+                self.stream.stop_stream()
 
     def _handle_silence_frame(self, frames):
         """处理静音帧"""

@@ -677,21 +677,22 @@ class ClaudeConversationController(ExternalConversationController):
             if not self.active:
                 return
 
-            # Critical anti-echo barrier: stop remote mic -> wait ALSA/reverb drain ->
-            # flush buffers -> play notify while mic is OFF -> brief chime drain -> clean restart.
+            # Anti-echo barrier without slow remote arecord kill/respawn:
+            # VAD stays paused (unregistered from GlobalStream) during drain + notify chime,
+            # then buffer is flushed cleanly so listening starts immediately with 0ms startup lag.
             self._just_barged_in = barged_in
-            await self._stop_recording()
-            await asyncio.sleep(drain_s)
             if active_vad:
                 active_vad.pause()
-                try:
-                    if active_vad.stream:
-                        active_vad.stream.clear_input()
-                except Exception:
-                    pass
+            if not barge_in_enabled:
+                await self._start_recording()
+            await asyncio.sleep(drain_s)
             await self._play_notify()
             await asyncio.sleep(0.10)
-            await self._start_recording()
+            if active_vad and getattr(active_vad, "stream", None):
+                try:
+                    active_vad.stream.clear_input()
+                except Exception:
+                    pass
 
         if vad is not None:
             try:
@@ -712,13 +713,13 @@ class ClaudeConversationController(ExternalConversationController):
                 self._paused_media_on_enter = True
                 self.__class__._pending_paused_media = False
 
-        # Mute mic & drain before_wakeup ("我在") acoustic tail before entering clean listening
-        await self._stop_recording()
-        await asyncio.sleep(0.25)
+        # Keep remote arecord warm (no kill/respawn lag); pause VAD during "我在" tail + "叮" cue
+        vad = get_vad()
+        if vad:
+            vad.pause()
+        await asyncio.sleep(0.15)
         await self._play_notify()
         await asyncio.sleep(0.10)
-        await self._start_recording()
-        vad = get_vad()
         if vad and getattr(vad, "stream", None):
             try:
                 vad.stream.clear_input()
@@ -787,6 +788,12 @@ class ClaudeConversationController(ExternalConversationController):
         if matched_enroll:
             logger.info(f"🪪 触发声纹录入指令: {matched_enroll!r}", module=self.LOG_MODULE)
             await self._run_voiceprint_enrollment(vad)
+            return "continue"
+
+        matched_vp_test = VoiceprintService.match_test_keyword(text)
+        if matched_vp_test:
+            logger.info(f"🪪 触发声纹测试指令: {matched_vp_test!r}", module=self.LOG_MODULE)
+            await self._run_voiceprint_test(vad)
             return "continue"
 
         matched_vp_reset = VoiceprintService.match_reset_keyword(text)
@@ -908,7 +915,7 @@ class ClaudeConversationController(ExternalConversationController):
             is_recording = True
             self._loop.call_soon_threadsafe(speech_started.set)
             logger.debug(f"VAD speech detected, buffer size: {len(speech_buffer)}", module=self.LOG_MODULE)
-            vad.resume("silence")
+            vad.resume("silence", clear_buffer=False)
 
         def _on_silence_hook():
             nonlocal is_recording
@@ -1003,143 +1010,362 @@ class ClaudeConversationController(ExternalConversationController):
         text = await asyncio.to_thread(ASRService.asr, clean_bytes, sample_rate)
         return (text or None), vp_result
 
-    async def _speak_system_prompt(self, text: str, vad=None) -> None:
-        """Speak a short system prompt with anti-echo mic mute & acoustic drain."""
+    async def _speak_system_prompt(
+        self,
+        text: str,
+        vad=None,
+        *,
+        play_ready_chime: bool = False,
+        stand_alone: bool = False,
+    ) -> None:
+        """Speak a system prompt with warm mic + clean acoustic drain + optional ready chime."""
         speaker = get_speaker()
         if not speaker or not text:
             return
         kws = get_kws()
+        active_vad = vad or get_vad()
         async with ClaudeManager._get_tts_lock():
-            if not self.active:
+            if not stand_alone and not self.active:
                 return
             if kws:
                 kws.pause()
-            await self._stop_recording()
+            if active_vad:
+                active_vad.pause()
             await self._stop_pcm_player()
             await self._set_led("speaking")
             try:
                 await speaker.play(text=text, blocking=True)
             finally:
                 ClaudeManager.record_spoken_text(text)
-                drain_s = max(0.15, float(self._cfg("post_tts_drain_seconds", 0.30)))
+                drain_s = max(0.18, float(self._cfg("post_tts_drain_seconds", 0.30)))
                 await asyncio.sleep(drain_s)
-                active_vad = vad or get_vad()
+                if play_ready_chime and (stand_alone or self.active):
+                    await self._play_notify()
+                    await asyncio.sleep(0.10)
                 if active_vad and getattr(active_vad, "stream", None):
                     try:
                         active_vad.stream.clear_input()
                     except Exception:
                         pass
-                if self.active:
-                    await self._start_recording()
+                if stand_alone or self.active:
                     await self._set_led("listening")
                 else:
                     await self._set_led("off")
 
-    async def _run_voiceprint_enrollment(self, vad=None) -> None:
-        """Interactive multi-phrase voiceprint enrollment flow on the speaker."""
+    async def _run_voiceprint_test(self, vad=None, *, stand_alone: bool = False) -> dict:
+        """Interactive live voiceprint verification with explicit spoken pass/fail + score."""
+        from core.services.audio.denoiser import SpeechDenoiser
+        from core.services.audio.speaker_id import VoiceprintService
+
+        active_vad = vad or get_vad()
+        status = VoiceprintService.get_status()
+        if not status.get("has_enrolled"):
+            await self._speak_system_prompt(
+                "当前还没有录入声纹，现在是不限声纹模式。你可以说录入声纹开始注册。",
+                vad=active_vad,
+                stand_alone=stand_alone,
+            )
+            return {"ok": False, "reason": "no_enrolled_speakers"}
+
+        if not active_vad or self.uses_xiaoai_asr():
+            await self._speak_system_prompt(
+                "当前不是本地录音模式，无法测试声纹。",
+                vad=active_vad,
+                stand_alone=stand_alone,
+            )
+            return {"ok": False, "reason": "not_local_asr"}
+
+        await self._speak_system_prompt(
+            "开始声纹测试，叮一声后请随便对我说一句完整的话。",
+            vad=active_vad,
+            play_ready_chime=True,
+            stand_alone=stand_alone,
+        )
+        speech_bytes = await self._wait_for_speech(active_vad)
+        if not stand_alone and not self.active:
+            return {"ok": False, "reason": "aborted"}
+        if speech_bytes is None:
+            await self._speak_system_prompt(
+                "没有听到说话声，声纹测试已结束。",
+                vad=active_vad,
+                stand_alone=stand_alone,
+            )
+            return {"ok": False, "reason": "timeout"}
+
+        dur_s = len(speech_bytes) / (16000 * 2)
+        clean_bytes = await asyncio.to_thread(SpeechDenoiser.denoise_pcm, speech_bytes, 16000)
+        res = await asyncio.to_thread(VoiceprintService.verify, clean_bytes, 16000)
+        score = res.get("score")
+        threshold = res.get("threshold")
+        reason = res.get("reason")
+        logger.info(f"🪪 声纹实测结果 (时长={dur_s:.1f}s): {res}", module=self.LOG_MODULE)
+
+        if reason == "too_short":
+            await self._speak_system_prompt(
+                f"刚才那句太短，只录到{dur_s:.1f}秒，请说一句长一点的话再测。",
+                vad=active_vad,
+                stand_alone=stand_alone,
+            )
+        elif score is not None and res.get("matched"):
+            await self._speak_system_prompt(
+                f"测试通过！识别为主人，相似度{score:.2f}，高于阈值{threshold:.2f}。",
+                vad=active_vad,
+                stand_alone=stand_alone,
+            )
+        elif score is not None:
+            await self._speak_system_prompt(
+                f"测试未通过，相似度{score:.2f}，低于阈值{threshold:.2f}。可以调低阈值或说重新录入声纹。",
+                vad=active_vad,
+                stand_alone=stand_alone,
+            )
+        else:
+            await self._speak_system_prompt(
+                "声纹特征提取失败，请稍微靠近音箱再测一次。",
+                vad=active_vad,
+                stand_alone=stand_alone,
+            )
+        return {"ok": bool(res.get("matched")), "result": res}
+
+    async def _run_voiceprint_enrollment(self, vad=None, *, stand_alone: bool = False) -> dict:
+        """Interactive multi-phrase voiceprint enrollment with clear per-step pass/fail feedback + live self-test."""
+        from core.services.audio.asr import ASRService
         from core.services.audio.denoiser import SpeechDenoiser
         from core.services.audio.speaker_id import VoiceprintService
 
         active_vad = vad or get_vad()
         if not active_vad or self.uses_xiaoai_asr():
             await self._speak_system_prompt(
-                "当前不是本地录音模式，暂时无法录入声纹。", vad=active_vad
+                "当前不是本地录音模式，暂时无法录入声纹。",
+                vad=active_vad,
+                stand_alone=stand_alone,
             )
-            return
+            return {"ok": False, "reason": "not_local_asr"}
 
         phrases = VoiceprintService.get_enroll_phrases()
         required = VoiceprintService.get_enroll_samples_required()
-        # Ensure we have at least `required` prompts
         while len(phrases) < required:
             phrases.append(phrases[-1])
         phrases = phrases[:required]
 
         speaker_name = VoiceprintService.get_default_speaker()
-        await self._speak_system_prompt(
-            f"开始录入主人声纹，一共{required}句话，每句请按正常语速自然朗读。",
-            vad=active_vad,
+        VoiceprintService.set_enrollment_state(
+            active=True,
+            step=0,
+            total=required,
+            status="starting",
+            last_message="开始录入主人声纹",
         )
-
-        embeddings = []
-        for idx, phrase in enumerate(phrases, start=1):
-            if not self.active:
-                return
-            collected = False
-            for attempt in range(2):
-                if not self.active:
-                    return
-                if attempt == 0:
-                    prompt = f"第{idx}句，请说：{phrase}"
-                else:
-                    prompt = f"刚才没有收完整，请再说一次第{idx}句：{phrase}"
-                await self._speak_system_prompt(prompt, vad=active_vad)
-                await self._set_led("listening")
-                speech_bytes = await self._wait_for_speech(active_vad)
-                if not self.active:
-                    return
-                if speech_bytes is None:
-                    await self._speak_system_prompt(
-                        "等待超时，声纹录入已取消。", vad=active_vad
-                    )
-                    return
-
-                dur_s = len(speech_bytes) / (16000 * 2)
-                if dur_s < 0.8:
-                    logger.info(
-                        f"🪪 声纹录入第 {idx} 句过短 ({dur_s:.2f}s)，请求重试",
-                        module=self.LOG_MODULE,
-                    )
-                    continue
-
-                clean_bytes = await asyncio.to_thread(
-                    SpeechDenoiser.denoise_pcm, speech_bytes, 16000
-                )
-                emb = await asyncio.to_thread(
-                    VoiceprintService.extract_embedding, clean_bytes, 16000
-                )
-                if emb is None:
-                    logger.warning(
-                        f"🪪 声纹录入第 {idx} 句向量提取失败", module=self.LOG_MODULE
-                    )
-                    continue
-
-                embeddings.append(emb)
-                logger.info(
-                    f"🪪 声纹录入进度 {idx}/{required} 成功 (时长={dur_s:.1f}s)",
-                    module=self.LOG_MODULE,
-                )
-                collected = True
-                break
-
-            if not collected:
-                await self._speak_system_prompt(
-                    "这一句多次未录入成功，请稍后重试声纹录入。", vad=active_vad
-                )
-                return
-
         try:
-            info = await asyncio.to_thread(
-                VoiceprintService.enroll_samples,
-                speaker_name,
-                embeddings,
-                replace=True,
-            )
-            intra = info.get("avg_intra_sim")
-            logger.info(
-                f"🪪 主人声纹录入完成: {info}", module=self.LOG_MODULE
-            )
-            quality_note = ""
-            if isinstance(intra, float) and intra < 0.45:
-                quality_note = "不过三句声音差异略大，后续如果识别不稳定可以重新录入。"
             await self._speak_system_prompt(
-                f"声纹录入完成，以后在对话中只会响应主人的声音。{quality_note}",
+                f"好的，开始录入主人声纹，一共{required}句。每句听见叮一声后再开口，说完我会告诉你有没有通过。",
                 vad=active_vad,
+                stand_alone=stand_alone,
             )
-        except Exception as exc:
-            logger.error(f"🪪 声纹保存失败: {exc}", module=self.LOG_MODULE)
+
+            embeddings = []
+            for idx, phrase in enumerate(phrases, start=1):
+                if not stand_alone and not self.active:
+                    VoiceprintService.set_enrollment_state(
+                        active=False, step=idx - 1, total=required, status="cancelled", last_message="对话已结束"
+                    )
+                    return {"ok": False, "reason": "aborted"}
+
+                collected = False
+                for attempt in range(3):
+                    if not stand_alone and not self.active:
+                        return {"ok": False, "reason": "aborted"}
+                    VoiceprintService.set_enrollment_state(
+                        active=True,
+                        step=idx,
+                        total=required,
+                        status="listening",
+                        last_message=f"等待第 {idx}/{required} 句 (第 {attempt + 1} 次尝试)",
+                    )
+                    if attempt == 0:
+                        prefix = "" if idx == 1 else f"第{idx - 1}句通过！"
+                        prompt = f"{prefix}第{idx}句，请说：{phrase}"
+                    else:
+                        prompt = f"请再说一遍第{idx}句：{phrase}"
+
+                    await self._speak_system_prompt(
+                        prompt,
+                        vad=active_vad,
+                        play_ready_chime=True,
+                        stand_alone=stand_alone,
+                    )
+                    speech_bytes = await self._wait_for_speech(active_vad)
+                    if not stand_alone and not self.active:
+                        return {"ok": False, "reason": "aborted"}
+                    if speech_bytes is None:
+                        VoiceprintService.set_enrollment_state(
+                            active=False, step=idx - 1, total=required, status="timeout", last_message=f"第 {idx} 句等待超时"
+                        )
+                        await self._speak_system_prompt(
+                            f"第{idx}句等待超时，声纹录入已取消。",
+                            vad=active_vad,
+                            stand_alone=stand_alone,
+                        )
+                        return {"ok": False, "reason": "timeout"}
+
+                    dur_s = len(speech_bytes) / (16000 * 2)
+                    clean_bytes = await asyncio.to_thread(
+                        SpeechDenoiser.denoise_pcm, speech_bytes, 16000
+                    )
+
+                    # Allow user to cancel enrollment by saying "取消"/"退出"
+                    if dur_s <= 2.2:
+                        heard = await asyncio.to_thread(ASRService.asr, clean_bytes, 16000)
+                        heard_clean = (heard or "").strip().strip("，。！？,.!? ")
+                        if heard_clean in ("取消", "取消录入", "不录了", "退出", "退下"):
+                            VoiceprintService.set_enrollment_state(
+                                active=False, step=idx - 1, total=required, status="cancelled", last_message="用户主动取消"
+                            )
+                            await self._speak_system_prompt(
+                                "好的，已取消声纹录入。",
+                                vad=active_vad,
+                                stand_alone=stand_alone,
+                            )
+                            return {"ok": False, "reason": "user_cancelled"}
+
+                    if dur_s < 1.0:
+                        msg = f"第 {idx} 句声音过短 ({dur_s:.1f}s)"
+                        logger.info(f"🪪 声纹录入{msg}，提示重录", module=self.LOG_MODULE)
+                        VoiceprintService.set_enrollment_state(
+                            active=True, step=idx, total=required, status="retry", last_message=msg
+                        )
+                        if attempt < 2:
+                            await self._speak_system_prompt(
+                                f"第{idx}句没通过，只录到{dur_s:.1f}秒，太短了，请完整慢一点说。",
+                                vad=active_vad,
+                                stand_alone=stand_alone,
+                            )
+                        continue
+
+                    emb = await asyncio.to_thread(
+                        VoiceprintService.extract_embedding, clean_bytes, 16000
+                    )
+                    if emb is None:
+                        msg = f"第 {idx} 句声纹向量提取失败"
+                        logger.warning(f"🪪 声纹录入{msg}", module=self.LOG_MODULE)
+                        VoiceprintService.set_enrollment_state(
+                            active=True, step=idx, total=required, status="retry", last_message=msg
+                        )
+                        if attempt < 2:
+                            await self._speak_system_prompt(
+                                f"第{idx}句没通过，声音不够清晰，请靠近一点重说。",
+                                vad=active_vad,
+                                stand_alone=stand_alone,
+                            )
+                        continue
+
+                    embeddings.append(emb)
+                    msg = f"第 {idx}/{required} 句录入通过 (时长={dur_s:.1f}s)"
+                    logger.info(f"🪪 声纹录入进度: {msg}", module=self.LOG_MODULE)
+                    VoiceprintService.set_enrollment_state(
+                        active=True, step=idx, total=required, status="passed_step", last_message=msg
+                    )
+                    collected = True
+                    break
+
+                if not collected:
+                    VoiceprintService.set_enrollment_state(
+                        active=False, step=idx - 1, total=required, status="failed", last_message=f"第 {idx} 句多次失败"
+                    )
+                    await self._speak_system_prompt(
+                        f"第{idx}句连续3次没有录入成功，声纹录入已取消，你可以稍后再试。",
+                        vad=active_vad,
+                        stand_alone=stand_alone,
+                    )
+                    return {"ok": False, "reason": f"step_{idx}_failed"}
+
+            try:
+                info = await asyncio.to_thread(
+                    VoiceprintService.enroll_samples,
+                    speaker_name,
+                    embeddings,
+                    replace=True,
+                )
+            except Exception as exc:
+                logger.error(f"🪪 声纹保存失败: {exc}", module=self.LOG_MODULE)
+                VoiceprintService.set_enrollment_state(
+                    active=False, step=required, total=required, status="error", last_message=f"保存失败: {exc}"
+                )
+                await self._speak_system_prompt(
+                    "声纹保存时出了点问题，请查看日志后重试。",
+                    vad=active_vad,
+                    stand_alone=stand_alone,
+                )
+                return {"ok": False, "reason": str(exc)}
+
+            intra = info.get("avg_intra_sim")
+            logger.info(f"🪪 主人声纹录入完成: {info}", module=self.LOG_MODULE)
+            if isinstance(intra, float):
+                quality = "质量很好" if intra >= 0.60 else ("质量正常" if intra >= 0.45 else "一致性偏低，建议后续重录")
+                summary = f"第{required}句通过！全部{required}句声纹已保存，一致性{intra:.2f}，{quality}。"
+            else:
+                summary = f"第{required}句通过！全部{required}句声纹已保存。"
+
+            # Immediate Step 4 live self-test so the user knows FOR SURE it passes!
+            VoiceprintService.set_enrollment_state(
+                active=True,
+                step=required,
+                total=required,
+                status="verifying",
+                last_message="正在进行实测验证",
+            )
             await self._speak_system_prompt(
-                "声纹保存时出了点问题，请查看日志后重试。", vad=active_vad
+                f"{summary}现在马上做一次验证测试，叮一声后请随便对我说一句完整的话。",
+                vad=active_vad,
+                play_ready_chime=True,
+                stand_alone=stand_alone,
             )
+            test_bytes = await self._wait_for_speech(active_vad)
+            verify_res = None
+            if test_bytes is not None and (stand_alone or self.active):
+                clean_test = await asyncio.to_thread(SpeechDenoiser.denoise_pcm, test_bytes, 16000)
+                verify_res = await asyncio.to_thread(VoiceprintService.verify, clean_test, 16000)
+                score = verify_res.get("score")
+                threshold = verify_res.get("threshold")
+                logger.info(f"🪪 录入后实测验证: {verify_res}", module=self.LOG_MODULE)
+                if score is not None and verify_res.get("matched"):
+                    final_msg = f"验证通过！成功识别为主人，相似度{score:.2f}，高于阈值{threshold:.2f}，声纹已生效。"
+                elif score is not None:
+                    final_msg = f"声纹已保存，但刚才验证相似度只有{score:.2f}，低于阈值{threshold:.2f}。可以调低阈值或稍后重录。"
+                else:
+                    final_msg = "声纹已保存并生效，随时可以说测试声纹来验证效果。"
+                await self._speak_system_prompt(final_msg, vad=active_vad, stand_alone=stand_alone)
+            else:
+                final_msg = "声纹已保存并生效，随时可以说测试声纹来验证效果。"
+                if stand_alone or self.active:
+                    await self._speak_system_prompt(final_msg, vad=active_vad, stand_alone=stand_alone)
+
+            VoiceprintService.set_enrollment_state(
+                active=False,
+                step=required,
+                total=required,
+                status="completed",
+                last_message=final_msg,
+            )
+            return {"ok": True, "info": info, "verify": verify_res}
+        finally:
+            if stand_alone:
+                await self._set_led("off")
+                kws = get_kws()
+                if kws:
+                    try:
+                        kws.resume(cooldown_seconds=0.8)
+                    except TypeError:
+                        kws.resume()
+
+    async def start_standalone_voiceprint_enrollment(self) -> dict:
+        """Start interactive voice enrollment directly from HTTP API (no wake word needed)."""
+        if self.active:
+            return {"ok": False, "error": "Conversation is currently active; say 录入声纹 directly."}
+        self._loop = asyncio.get_running_loop()
+        kws = get_kws()
+        if kws:
+            kws.pause()
+        return await self._run_voiceprint_enrollment(get_vad(), stand_alone=True)
 
     async def _run_one_turn_with_local_asr(self) -> str:
         vad = get_vad()

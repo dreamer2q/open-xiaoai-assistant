@@ -53,6 +53,7 @@ class APIServer:
         # Audio denoiser & speaker voiceprint endpoints
         self.app.router.add_get("/api/voiceprint/status", self.handle_voiceprint_status)
         self.app.router.add_post("/api/voiceprint/config", self.handle_voiceprint_config)
+        self.app.router.add_post("/api/voiceprint/enroll", self.handle_voiceprint_enroll)
         self.app.router.add_post("/api/voiceprint/reset", self.handle_voiceprint_reset)
 
     def _create_background_task(
@@ -822,4 +823,34 @@ class APIServer:
         ok = VoiceprintService.remove_speaker(name)
         return web.json_response(
             {"success": ok, "data": {"speaker": name, "removed": ok}}
+        )
+
+    async def handle_voiceprint_enroll(self, request: web.Request) -> web.Response:
+        """POST /api/voiceprint/enroll - Trigger interactive voiceprint enrollment on the speaker."""
+        from core.claude_conversation import ClaudeConversationController
+        from core.services.audio.speaker_id import VoiceprintService
+        from core.wakeup_session import EventManager
+
+        vp_status = VoiceprintService.get_status()
+        if vp_status.get("enrollment", {}).get("active"):
+            return web.json_response(
+                {"success": False, "error": "Voiceprint enrollment is already in progress"},
+                status=409,
+            )
+        active_ctrl = getattr(EventManager, "_claude_controller", None)
+        if active_ctrl and active_ctrl.is_active():
+            return web.json_response(
+                {"success": False, "error": "Conversation is active; say '录入声纹' on speaker"},
+                status=409,
+            )
+        ctrl = ClaudeConversationController()
+        self._create_background_task(
+            ctrl.start_standalone_voiceprint_enrollment(),
+            name="voiceprint-enroll",
+        )
+        return web.json_response(
+            {
+                "success": True,
+                "data": {"started": True, "message": "Voiceprint enrollment started on speaker"},
+            }
         )

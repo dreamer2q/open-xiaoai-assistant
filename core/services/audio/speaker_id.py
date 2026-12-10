@@ -39,14 +39,29 @@ DEFAULT_SV_MODEL = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 DEFAULT_PROFILES_PATH = Path.home() / ".open-xiaoai-bridge" / "voiceprints.json"
 
 DEFAULT_ENROLL_PHRASES = [
-    "今天天气不错，帮我看看接下来的日程安排",
-    "请把房间里的灯光调柔和一点，顺便放点轻音乐",
-    "Hello Friday, please check my reminders and notes",
+    "星期五，今天天气怎么样",
+    "我是你的主人，帮我记一下待办",
+    "房间里有人说话时请只听我的",
 ]
-DEFAULT_ENROLL_KEYWORDS = ["录入声纹", "注册声纹", "重新录入声纹", "更新声纹"]
+DEFAULT_ENROLL_KEYWORDS = [
+    "录入声纹", "重新录入声纹", "注册声纹", "更新声纹", "录声纹", "重录声纹", "录制声纹",
+]
+DEFAULT_TEST_KEYWORDS = [
+    "测试声纹", "验证声纹", "检查声纹", "声纹测试", "声纹验证", "声纹状态", "查看声纹", "试试声纹", "测一下声纹",
+]
 DEFAULT_RESET_KEYWORDS = ["删除声纹", "清空声纹", "重置声纹"]
 
 _PUNCT_STRIP = "，。！？、,.!?；;：: “”\"'()（）[]【】\t\r\n"
+
+
+def _normalize_vp_command(text: str) -> str:
+    """Normalize common Paraformer homophones for voiceprint commands."""
+    s = str(text or "").strip().strip(_PUNCT_STRIP).replace(" ", "").lower()
+    for wrong in ("声文", "声闻", "生文", "生纹", "森文", "森纹", "深文", "深纹"):
+        s = s.replace(wrong, "声纹")
+    for wrong in ("路入", "鹿入", "录如"):
+        s = s.replace(wrong, "录入")
+    return s
 
 
 def _resolve_model_path(model_cfg: str) -> Path:
@@ -87,6 +102,14 @@ class _VoiceprintService:
         self._total_verified: int = 0
         self._total_rejected: int = 0
         self._total_bypassed: int = 0
+        self._enrollment_state: dict[str, Any] = {
+            "active": False,
+            "step": 0,
+            "total": 0,
+            "status": "idle",
+            "last_message": "",
+            "updated_at": 0.0,
+        }
 
     def _get_config(self) -> dict[str, Any]:
         cfg = ConfigManager.instance().get_app_config("speaker_verification", {}) or {}
@@ -125,19 +148,57 @@ class _VoiceprintService:
             n = 3
         return max(1, min(6, n))
 
+    def set_enrollment_state(
+        self,
+        *,
+        active: bool,
+        step: int = 0,
+        total: int = 0,
+        status: str = "idle",
+        last_message: str = "",
+    ) -> None:
+        self._enrollment_state = {
+            "active": bool(active),
+            "step": int(step),
+            "total": int(total),
+            "status": str(status),
+            "last_message": str(last_message),
+            "updated_at": round(time.time(), 1),
+        }
+
     def match_enroll_keyword(self, text: str) -> Optional[str]:
         cfg = self._get_config()
         keywords = cfg.get("enroll_keywords")
         if not isinstance(keywords, (list, tuple)):
             keywords = DEFAULT_ENROLL_KEYWORDS
-        cleaned = str(text or "").strip().strip(_PUNCT_STRIP).lower()
-        if not cleaned:
+        cleaned = _normalize_vp_command(text)
+        if not cleaned or len(cleaned) > 14:
+            return None
+        if any(q in cleaned for q in ("什么", "怎么", "为什么", "失败", "原理")):
             return None
         for kw in keywords:
-            norm_kw = str(kw or "").strip().strip(_PUNCT_STRIP).lower()
+            norm_kw = _normalize_vp_command(str(kw or ""))
             if not norm_kw:
                 continue
-            if cleaned == norm_kw or any(cleaned == f"{pfx}{norm_kw}" for pfx in ("帮我", "请帮我", "给我", "我要", "开始", "现在")):
+            if cleaned == norm_kw or (norm_kw in cleaned and len(cleaned) <= len(norm_kw) + 6):
+                return str(kw)
+        return None
+
+    def match_test_keyword(self, text: str) -> Optional[str]:
+        cfg = self._get_config()
+        keywords = cfg.get("test_keywords")
+        if not isinstance(keywords, (list, tuple)):
+            keywords = DEFAULT_TEST_KEYWORDS
+        cleaned = _normalize_vp_command(text)
+        if not cleaned or len(cleaned) > 14:
+            return None
+        if any(q in cleaned for q in ("什么", "怎么", "为什么", "原理")):
+            return None
+        for kw in keywords:
+            norm_kw = _normalize_vp_command(str(kw or ""))
+            if not norm_kw:
+                continue
+            if cleaned == norm_kw or (norm_kw in cleaned and len(cleaned) <= len(norm_kw) + 6):
                 return str(kw)
         return None
 
@@ -146,14 +207,16 @@ class _VoiceprintService:
         keywords = cfg.get("reset_keywords")
         if not isinstance(keywords, (list, tuple)):
             keywords = DEFAULT_RESET_KEYWORDS
-        cleaned = str(text or "").strip().strip(_PUNCT_STRIP).lower()
-        if not cleaned:
+        cleaned = _normalize_vp_command(text)
+        if not cleaned or len(cleaned) > 14:
+            return None
+        if any(q in cleaned for q in ("什么", "怎么", "为什么", "原理")):
             return None
         for kw in keywords:
-            norm_kw = str(kw or "").strip().strip(_PUNCT_STRIP).lower()
+            norm_kw = _normalize_vp_command(str(kw or ""))
             if not norm_kw:
                 continue
-            if cleaned == norm_kw or any(cleaned == f"{pfx}{norm_kw}" for pfx in ("帮我", "请帮我", "给我", "我要")):
+            if cleaned == norm_kw or (norm_kw in cleaned and len(cleaned) <= len(norm_kw) + 6):
                 return str(kw)
         return None
 
@@ -611,7 +674,9 @@ class _VoiceprintService:
             "allow_unregistered": bool(cfg.get("allow_unregistered", True)),
             "enroll_samples_required": self.get_enroll_samples_required(),
             "enroll_keywords": list(cfg.get("enroll_keywords") or DEFAULT_ENROLL_KEYWORDS),
+            "test_keywords": list(cfg.get("test_keywords") or DEFAULT_TEST_KEYWORDS),
             "reset_keywords": list(cfg.get("reset_keywords") or DEFAULT_RESET_KEYWORDS),
+            "enrollment": dict(self._enrollment_state),
             "load_time_ms": self._load_time_ms,
             "last_latency_ms": self._last_latency_ms,
             "stats": {
