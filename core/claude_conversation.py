@@ -90,6 +90,7 @@ class ClaudeConversationController(ExternalConversationController):
         self._led_lock = asyncio.Lock()
         self._led_epoch = 0
         self._thinking_sound_task: asyncio.Task | None = None
+        self._thinking_pcm_cache: tuple[str, float, bytes] | None = None
         self._steer_task: asyncio.Task | None = None
         self._paused_media_on_enter: bool = False
         self._active_vad = None
@@ -547,8 +548,8 @@ class ClaudeConversationController(ExternalConversationController):
         speech_bytes = await self._wait_for_speech(vad)
         if speech_bytes is None:
             return None
-        from core.services.audio.asr import ASRService
-        return ASRService.asr(speech_bytes, sample_rate=16000) or None
+        text, _vp = await self._process_local_speech(speech_bytes, sample_rate=16000)
+        return text or None
 
     # ------------------------------------------------------------------
     # Waiting for Claude reply (LED 2 + soft thinking sound + Steer)
@@ -780,6 +781,26 @@ class ClaudeConversationController(ExternalConversationController):
             logger.info(f"Exit keyword: {matched_exit} (utterance={text!r})", module=self.LOG_MODULE)
             return "exit"
 
+        from core.services.audio.speaker_id import VoiceprintService
+
+        matched_enroll = VoiceprintService.match_enroll_keyword(text)
+        if matched_enroll:
+            logger.info(f"🪪 触发声纹录入指令: {matched_enroll!r}", module=self.LOG_MODULE)
+            await self._run_voiceprint_enrollment(vad)
+            return "continue"
+
+        matched_vp_reset = VoiceprintService.match_reset_keyword(text)
+        if matched_vp_reset:
+            logger.info(f"🪪 触发声纹清空指令: {matched_vp_reset!r}", module=self.LOG_MODULE)
+            removed = VoiceprintService.reset_all()
+            msg = (
+                "已清空已录入的声纹，现在恢复为不限声纹模式。"
+                if removed > 0
+                else "当前还没有录入过声纹。"
+            )
+            await self._speak_system_prompt(msg, vad=vad)
+            return "continue"
+
         was_barge_in = self._just_barged_in
         self._just_barged_in = False
         use_thinking_sound = self._has_thinking_sound()
@@ -941,6 +962,185 @@ class ClaudeConversationController(ExternalConversationController):
             self._active_vad = None
             self._waiting_for_speech_start = False
 
+    async def _process_local_speech(
+        self,
+        speech_bytes: bytes,
+        *,
+        sample_rate: int = 16000,
+        skip_voiceprint: bool = False,
+    ) -> tuple[str | None, dict | None]:
+        """Run GTCRN denoising -> CAM++ speaker verification -> ASR in worker threads."""
+        from core.services.audio.asr import ASRService
+        from core.services.audio.denoiser import SpeechDenoiser
+        from core.services.audio.speaker_id import VoiceprintService
+
+        clean_bytes = await asyncio.to_thread(
+            SpeechDenoiser.denoise_pcm, speech_bytes, sample_rate
+        )
+
+        vp_result = None
+        if not skip_voiceprint:
+            vp_result = await asyncio.to_thread(
+                VoiceprintService.verify, clean_bytes, sample_rate
+            )
+            if not vp_result.get("allowed", True):
+                logger.info(
+                    f"🛡️ 声纹拦截非主人语音 "
+                    f"(score={vp_result.get('score')}, 阈值={vp_result.get('threshold')}, "
+                    f"时长={vp_result.get('duration_s')}s, 匹配对象={vp_result.get('speaker')})",
+                    module=self.LOG_MODULE,
+                )
+                return None, vp_result
+            if vp_result.get("reason") in ("verified", "observe_match", "observe_reject"):
+                logger.info(
+                    f"🪪 声纹校验 [{vp_result.get('reason')}] "
+                    f"score={vp_result.get('score')} (mean={vp_result.get('mean_score')}, "
+                    f"max={vp_result.get('max_sample_score')}, 阈值={vp_result.get('threshold')}, "
+                    f"speaker={vp_result.get('speaker')})",
+                    module=self.LOG_MODULE,
+                )
+
+        text = await asyncio.to_thread(ASRService.asr, clean_bytes, sample_rate)
+        return (text or None), vp_result
+
+    async def _speak_system_prompt(self, text: str, vad=None) -> None:
+        """Speak a short system prompt with anti-echo mic mute & acoustic drain."""
+        speaker = get_speaker()
+        if not speaker or not text:
+            return
+        kws = get_kws()
+        async with ClaudeManager._get_tts_lock():
+            if not self.active:
+                return
+            if kws:
+                kws.pause()
+            await self._stop_recording()
+            await self._stop_pcm_player()
+            await self._set_led("speaking")
+            try:
+                await speaker.play(text=text, blocking=True)
+            finally:
+                ClaudeManager.record_spoken_text(text)
+                drain_s = max(0.15, float(self._cfg("post_tts_drain_seconds", 0.30)))
+                await asyncio.sleep(drain_s)
+                active_vad = vad or get_vad()
+                if active_vad and getattr(active_vad, "stream", None):
+                    try:
+                        active_vad.stream.clear_input()
+                    except Exception:
+                        pass
+                if self.active:
+                    await self._start_recording()
+                    await self._set_led("listening")
+                else:
+                    await self._set_led("off")
+
+    async def _run_voiceprint_enrollment(self, vad=None) -> None:
+        """Interactive multi-phrase voiceprint enrollment flow on the speaker."""
+        from core.services.audio.denoiser import SpeechDenoiser
+        from core.services.audio.speaker_id import VoiceprintService
+
+        active_vad = vad or get_vad()
+        if not active_vad or self.uses_xiaoai_asr():
+            await self._speak_system_prompt(
+                "当前不是本地录音模式，暂时无法录入声纹。", vad=active_vad
+            )
+            return
+
+        phrases = VoiceprintService.get_enroll_phrases()
+        required = VoiceprintService.get_enroll_samples_required()
+        # Ensure we have at least `required` prompts
+        while len(phrases) < required:
+            phrases.append(phrases[-1])
+        phrases = phrases[:required]
+
+        speaker_name = VoiceprintService.get_default_speaker()
+        await self._speak_system_prompt(
+            f"开始录入主人声纹，一共{required}句话，每句请按正常语速自然朗读。",
+            vad=active_vad,
+        )
+
+        embeddings = []
+        for idx, phrase in enumerate(phrases, start=1):
+            if not self.active:
+                return
+            collected = False
+            for attempt in range(2):
+                if not self.active:
+                    return
+                if attempt == 0:
+                    prompt = f"第{idx}句，请说：{phrase}"
+                else:
+                    prompt = f"刚才没有收完整，请再说一次第{idx}句：{phrase}"
+                await self._speak_system_prompt(prompt, vad=active_vad)
+                await self._set_led("listening")
+                speech_bytes = await self._wait_for_speech(active_vad)
+                if not self.active:
+                    return
+                if speech_bytes is None:
+                    await self._speak_system_prompt(
+                        "等待超时，声纹录入已取消。", vad=active_vad
+                    )
+                    return
+
+                dur_s = len(speech_bytes) / (16000 * 2)
+                if dur_s < 0.8:
+                    logger.info(
+                        f"🪪 声纹录入第 {idx} 句过短 ({dur_s:.2f}s)，请求重试",
+                        module=self.LOG_MODULE,
+                    )
+                    continue
+
+                clean_bytes = await asyncio.to_thread(
+                    SpeechDenoiser.denoise_pcm, speech_bytes, 16000
+                )
+                emb = await asyncio.to_thread(
+                    VoiceprintService.extract_embedding, clean_bytes, 16000
+                )
+                if emb is None:
+                    logger.warning(
+                        f"🪪 声纹录入第 {idx} 句向量提取失败", module=self.LOG_MODULE
+                    )
+                    continue
+
+                embeddings.append(emb)
+                logger.info(
+                    f"🪪 声纹录入进度 {idx}/{required} 成功 (时长={dur_s:.1f}s)",
+                    module=self.LOG_MODULE,
+                )
+                collected = True
+                break
+
+            if not collected:
+                await self._speak_system_prompt(
+                    "这一句多次未录入成功，请稍后重试声纹录入。", vad=active_vad
+                )
+                return
+
+        try:
+            info = await asyncio.to_thread(
+                VoiceprintService.enroll_samples,
+                speaker_name,
+                embeddings,
+                replace=True,
+            )
+            intra = info.get("avg_intra_sim")
+            logger.info(
+                f"🪪 主人声纹录入完成: {info}", module=self.LOG_MODULE
+            )
+            quality_note = ""
+            if isinstance(intra, float) and intra < 0.45:
+                quality_note = "不过三句声音差异略大，后续如果识别不稳定可以重新录入。"
+            await self._speak_system_prompt(
+                f"声纹录入完成，以后在对话中只会响应主人的声音。{quality_note}",
+                vad=active_vad,
+            )
+        except Exception as exc:
+            logger.error(f"🪪 声纹保存失败: {exc}", module=self.LOG_MODULE)
+            await self._speak_system_prompt(
+                "声纹保存时出了点问题，请查看日志后重试。", vad=active_vad
+            )
+
     async def _run_one_turn_with_local_asr(self) -> str:
         vad = get_vad()
         if not vad:
@@ -952,10 +1152,11 @@ class ClaudeConversationController(ExternalConversationController):
         if speech_bytes is None:
             return "timeout"
 
-        from core.services.audio.asr import ASRService
-
         dur_s = len(speech_bytes) / (16000 * 2)
-        text = ASRService.asr(speech_bytes, sample_rate=16000)
+        text, vp = await self._process_local_speech(speech_bytes, sample_rate=16000)
+        if vp is not None and not vp.get("allowed", True):
+            return "continue"
+
         logger.info(f"🎤 本地 ASR ({dur_s:.1f}s): {text!r}", module=self.LOG_MODULE)
         if not text:
             return "continue"

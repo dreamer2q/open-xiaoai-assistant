@@ -278,12 +278,19 @@ class MainApp:
                     == "local_asr"
                 )
             ):
-                from core.services.audio.asr import ASRService
+                def _warmup_audio_models():
+                    from core.services.audio.asr import ASRService
+                    from core.services.audio.denoiser import SpeechDenoiser
+                    from core.services.audio.speaker_id import VoiceprintService
+
+                    ASRService.ensure_loaded()
+                    SpeechDenoiser.ensure_loaded()
+                    VoiceprintService.ensure_loaded()
 
                 threading.Thread(
-                    target=ASRService.ensure_loaded,
+                    target=_warmup_audio_models,
                     daemon=True,
-                    name="asr-warmup",
+                    name="audio-models-warmup",
                 ).start()
 
     def _run_event_loop(self):

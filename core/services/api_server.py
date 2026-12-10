@@ -50,6 +50,10 @@ class APIServer:
         self.app.router.add_post("/api/claude/reload", self.handle_claude_reload)
         self.app.router.add_get("/api/startup/preview", self.handle_startup_preview)
         self.app.router.add_post("/api/startup/announce", self.handle_startup_announce)
+        # Audio denoiser & speaker voiceprint endpoints
+        self.app.router.add_get("/api/voiceprint/status", self.handle_voiceprint_status)
+        self.app.router.add_post("/api/voiceprint/config", self.handle_voiceprint_config)
+        self.app.router.add_post("/api/voiceprint/reset", self.handle_voiceprint_reset)
 
     def _create_background_task(
         self,
@@ -735,3 +739,87 @@ class APIServer:
 
         result = await ClaudeManager.schedule_reload()
         return web.json_response({"success": bool(result.get("ok")), "data": result})
+
+    async def handle_voiceprint_status(self, request: web.Request) -> web.Response:
+        """GET /api/voiceprint/status - Return GTCRN denoiser & CAM++ voiceprint status and recent scores."""
+        from core.services.audio.denoiser import SpeechDenoiser
+        from core.services.audio.speaker_id import VoiceprintService
+
+        return web.json_response(
+            {
+                "success": True,
+                "data": {
+                    "denoiser": SpeechDenoiser.get_status(),
+                    "voiceprint": VoiceprintService.get_status(),
+                },
+            }
+        )
+
+    async def handle_voiceprint_config(self, request: web.Request) -> web.Response:
+        """POST /api/voiceprint/config - Runtime tune denoiser and speaker verification parameters."""
+        from core.services.audio.denoiser import SpeechDenoiser
+        from core.services.audio.speaker_id import VoiceprintService
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"success": False, "error": "Invalid JSON body"}, status=400
+            )
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"success": False, "error": "JSON object required"}, status=400
+            )
+
+        try:
+            if "denoiser_enabled" in body or "mix_ratio" in body:
+                SpeechDenoiser.set_runtime_override(
+                    enabled=body.get("denoiser_enabled"),
+                    mix_ratio=body.get("mix_ratio"),
+                )
+            if any(
+                k in body
+                for k in ("enabled", "mode", "threshold", "min_duration_seconds")
+            ):
+                VoiceprintService.set_runtime_override(
+                    enabled=body.get("enabled"),
+                    mode=body.get("mode"),
+                    threshold=body.get("threshold"),
+                    min_duration_seconds=body.get("min_duration_seconds"),
+                )
+        except ValueError as exc:
+            return web.json_response(
+                {"success": False, "error": str(exc)}, status=400
+            )
+
+        return web.json_response(
+            {
+                "success": True,
+                "data": {
+                    "denoiser": SpeechDenoiser.get_status(),
+                    "voiceprint": VoiceprintService.get_status(),
+                },
+            }
+        )
+
+    async def handle_voiceprint_reset(self, request: web.Request) -> web.Response:
+        """POST /api/voiceprint/reset - Remove a specific speaker or clear all voiceprints."""
+        from core.services.audio.speaker_id import VoiceprintService
+
+        body = {}
+        if request.can_read_body:
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+        name = str(body.get("name", "") or "").strip()
+        clear_all = bool(body.get("all", False))
+        if clear_all or not name:
+            removed = VoiceprintService.reset_all()
+            return web.json_response(
+                {"success": True, "data": {"removed_count": removed}}
+            )
+        ok = VoiceprintService.remove_speaker(name)
+        return web.json_response(
+            {"success": ok, "data": {"speaker": name, "removed": ok}}
+        )
