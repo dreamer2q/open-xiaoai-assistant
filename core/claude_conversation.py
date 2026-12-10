@@ -677,6 +677,75 @@ class ClaudeConversationController(ExternalConversationController):
             return "timeout"
         return await self._dispatch_utterance(text, vad=None)
 
+    async def _wait_for_speech(self, vad) -> bytes | None:
+        """Two-phase VAD wait: timeout applies to speech START; once speaking, allow up to 60s."""
+        from core.wakeup_session import EventManager
+
+        speech_started = asyncio.Event()
+        self._vad_future = self._loop.create_future()
+        recording_frames: list[bytes] = []
+        is_recording = False
+
+        original_on_speech = EventManager.on_speech
+        original_on_silence = EventManager.on_silence
+
+        def _on_speech_hook(speech_buffer: bytes):
+            nonlocal is_recording
+            recording_frames.append(speech_buffer)
+            is_recording = True
+            self._loop.call_soon_threadsafe(speech_started.set)
+            logger.debug(f"VAD speech detected, buffer size: {len(speech_buffer)}", module=self.LOG_MODULE)
+            vad.resume("silence")
+
+        def _on_silence_hook():
+            nonlocal is_recording
+            is_recording = False
+            logger.debug("VAD detected silence, stop recording", module=self.LOG_MODULE)
+            if self._vad_future and not self._vad_future.done():
+                self._loop.call_soon_threadsafe(
+                    self._vad_future.set_result, b"".join(recording_frames)
+                )
+
+        _orig_handle_speech = vad._handle_speech_frame
+        _orig_handle_silence = vad._handle_silence_frame
+
+        def _recording_speech_frame(frames):
+            if is_recording:
+                recording_frames.append(bytes(frames))
+            _orig_handle_speech(frames)
+
+        def _recording_silence_frame(frames):
+            if is_recording:
+                recording_frames.append(bytes(frames))
+            _orig_handle_silence(frames)
+
+        EventManager.on_speech = _on_speech_hook
+        EventManager.on_silence = _on_silence_hook
+        vad._handle_speech_frame = _recording_speech_frame
+        vad._handle_silence_frame = _recording_silence_frame
+
+        try:
+            vad.resume("speech")
+            try:
+                await asyncio.wait_for(speech_started.wait(), timeout=self.timeout)
+            except asyncio.TimeoutError:
+                logger.info(f"⌛ 本地 VAD 等待超时 ({self.timeout}s 未检测到有效说话声)", module=self.LOG_MODULE)
+                vad.pause()
+                return None
+
+            try:
+                return await asyncio.wait_for(self._vad_future, timeout=60)
+            except asyncio.TimeoutError:
+                logger.info("⌛ 单句说话超过 60s 上限，截断并提交识别", module=self.LOG_MODULE)
+                vad.pause()
+                return b"".join(recording_frames) or None
+        finally:
+            EventManager.on_speech = original_on_speech
+            EventManager.on_silence = original_on_silence
+            vad._handle_speech_frame = _orig_handle_speech
+            vad._handle_silence_frame = _orig_handle_silence
+            self._vad_future = None
+
     async def _run_one_turn_with_local_asr(self) -> str:
         vad = get_vad()
         if not vad:
@@ -690,8 +759,9 @@ class ClaudeConversationController(ExternalConversationController):
 
         from core.services.audio.asr import ASRService
 
+        dur_s = len(speech_bytes) / (16000 * 2)
         text = ASRService.asr(speech_bytes, sample_rate=16000)
+        logger.info(f"🎤 本地 ASR ({dur_s:.1f}s): {text!r}", module=self.LOG_MODULE)
         if not text:
-            logger.debug("ASR empty, retrying", module=self.LOG_MODULE)
             return "continue"
         return await self._dispatch_utterance(text, vad=vad)
