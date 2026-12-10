@@ -48,6 +48,8 @@ class APIServer:
         self.app.router.add_post("/api/claude/steer", self.handle_claude_steer)
         self.app.router.add_post("/api/claude/compact", self.handle_claude_compact)
         self.app.router.add_post("/api/claude/reload", self.handle_claude_reload)
+        self.app.router.add_get("/api/startup/preview", self.handle_startup_preview)
+        self.app.router.add_post("/api/startup/announce", self.handle_startup_announce)
 
     def _create_background_task(
         self,
@@ -385,13 +387,57 @@ class APIServer:
         GET /api/health
         Health check endpoint
         """
+        xiaoai = get_xiaoai()
+        conn = xiaoai.get_connection_state() if xiaoai and hasattr(xiaoai, "get_connection_state") else {}
         return web.json_response({
             "success": True,
             "data": {
                 "status": "healthy",
-                "speaker_ready": get_speaker() is not None
+                "speaker_ready": get_speaker() is not None,
+                "speaker_connected": bool(conn.get("connected", False)),
+                "connection": conn,
             }
         })
+
+    async def handle_startup_preview(self, request: web.Request) -> web.Response:
+        """GET /api/startup/preview - Dry-run startup announcement rendering & health context."""
+        try:
+            from core.services.startup_announce import StartupAnnouncer
+            xiaoai = get_xiaoai()
+            conn = xiaoai.get_connection_state() if xiaoai and hasattr(xiaoai, "get_connection_state") else {}
+            is_reconnect = request.query.get("reconnect", "false").lower() in ("1", "true", "yes")
+            data = await StartupAnnouncer.preview(
+                peer_addr=str(conn.get("peer_addr", "")),
+                is_reconnect=is_reconnect,
+            )
+            return web.json_response({"success": True, "data": data})
+        except Exception as e:
+            logger.error(f"[APIServer] Error previewing startup announcement: {e}")
+            return web.json_response({"success": False, "error": str(e)}, status=500)
+
+    async def handle_startup_announce(self, request: web.Request) -> web.Response:
+        """POST /api/startup/announce - Trigger startup announcement (supports force / dry_run)."""
+        try:
+            payload = await request.json() if request.can_read_body else {}
+            if not isinstance(payload, dict):
+                payload = {}
+            force = bool(payload.get("force", False))
+            dry_run = bool(payload.get("dry_run", False))
+            is_reconnect = bool(payload.get("reconnect", False))
+
+            from core.services.startup_announce import StartupAnnouncer
+            xiaoai = get_xiaoai()
+            conn = xiaoai.get_connection_state() if xiaoai and hasattr(xiaoai, "get_connection_state") else {}
+            res = await StartupAnnouncer.announce(
+                peer_addr=str(conn.get("peer_addr", "")),
+                is_reconnect=is_reconnect,
+                force=force,
+                dry_run=dry_run,
+            )
+            return web.json_response({"success": bool(res.get("ok", True)), "data": res})
+        except Exception as e:
+            logger.error(f"[APIServer] Error triggering startup announcement: {e}")
+            return web.json_response({"success": False, "error": str(e)}, status=500)
 
     async def handle_tts_doubao(self, request: web.Request) -> web.Response:
         """

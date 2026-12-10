@@ -32,6 +32,11 @@ impl PythonManager {
         Ok(())
     }
 
+    pub fn has_fn(&self, key: &str) -> bool {
+        let functions = self.functions.read().unwrap();
+        functions.contains_key(key)
+    }
+
     pub fn call_fn(&self, key: &str, arg: Option<PyObject>) -> PyResult<PyObject> {
         let functions = self.functions.read().unwrap();
         if let Some(function) = functions.get(key) {

@@ -40,6 +40,11 @@ class XiaoAI:
     _MAX_SUPPRESSED_DIALOGS = 100
     _SUPPRESS_RETRY_INTERVAL = 0.15
     _TRAILING_WAKE_GUARD_SECONDS = 0.8
+    _is_connected: bool = False
+    _peer_addr: str = ""
+    _connected_at: float = 0.0
+    _disconnected_at: float = 0.0
+    _connect_count: int = 0
 
     @classmethod
     def refresh_runtime_config(cls, *_args):
@@ -330,6 +335,54 @@ class XiaoAI:
         future.add_done_callback(_log_result)
 
     @classmethod
+    def get_connection_state(cls) -> dict:
+        now = time.time()
+        return {
+            "connected": cls._is_connected,
+            "peer_addr": cls._peer_addr,
+            "connected_at": cls._connected_at,
+            "disconnected_at": cls._disconnected_at,
+            "connect_count": cls._connect_count,
+            "connected_seconds": round(now - cls._connected_at, 1)
+            if cls._is_connected and cls._connected_at > 0
+            else 0.0,
+        }
+
+    @classmethod
+    def __on_connected(cls, peer_addr: str = ""):
+        now = time.time()
+        was_ever_connected = cls._connect_count > 0
+        offline_seconds = (
+            max(0.0, now - cls._disconnected_at)
+            if was_ever_connected and cls._disconnected_at > 0
+            else 0.0
+        )
+        cls._is_connected = True
+        cls._peer_addr = str(peer_addr or "")
+        cls._connected_at = now
+        cls._connect_count += 1
+
+        try:
+            from core.services.startup_announce import StartupAnnouncer
+            StartupAnnouncer.schedule_on_connected(
+                peer_addr=cls._peer_addr,
+                is_reconnect=was_ever_connected,
+                offline_seconds=offline_seconds,
+            )
+        except Exception as exc:
+            logger.error(f"[XiaoAI] Failed to schedule startup announcement: {exc}")
+
+    @classmethod
+    def __on_disconnected(cls, peer_addr: str = ""):
+        cls._is_connected = False
+        cls._disconnected_at = time.time()
+        try:
+            from core.services.startup_announce import StartupAnnouncer
+            StartupAnnouncer.cancel_pending()
+        except Exception:
+            pass
+
+    @classmethod
     async def init_xiaoai(cls):
         cls.refresh_runtime_config()
         cls.config_manager.add_reload_listener(cls.refresh_runtime_config)
@@ -337,6 +390,8 @@ class XiaoAI:
         GlobalStream.on_output_data = cls.on_output_data
         open_xiaoai_server.register_fn("on_input_data", cls.on_input_data)
         open_xiaoai_server.register_fn("on_event", cls.__on_event)
+        open_xiaoai_server.register_fn("on_connected", cls.__on_connected)
+        open_xiaoai_server.register_fn("on_disconnected", cls.__on_disconnected)
         cls.__init_background_event_loop()
         logger.info("[XiaoAI] 启动小爱音箱服务...")
         print(ASCII_BANNER)

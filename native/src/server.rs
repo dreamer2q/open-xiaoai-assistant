@@ -12,6 +12,7 @@ use pyo3::types::PyString;
 use pyo3::Python;
 use serde_json::json;
 use std::env;
+use std::sync::atomic::Ordering;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, accept_hdr_async};
 
@@ -30,10 +31,8 @@ fn is_audio_input_enabled() -> bool {
     }
 }
 
-async fn test() -> Result<(), AppError> {
-    SpeakerManager::play_text("已连接").await?;
-
-    // Only start recording if audio input is enabled
+async fn on_client_ready(addr: std::net::SocketAddr) -> Result<(), AppError> {
+    // Start recording first if audio input is enabled so microphone/KWS is live immediately.
     if is_audio_input_enabled() {
         let _ = RPC::instance()
             .call_remote(
@@ -49,6 +48,18 @@ async fn test() -> Result<(), AppError> {
                 None,
             )
             .await;
+    }
+
+    // Delegate online announcement / lifecycle logic to Python when registered.
+    // Falls back to legacy "已连接" prompt when the native module is used standalone.
+    if PythonManager::instance().has_fn("on_connected") {
+        let addr_str = addr.to_string();
+        let data = Python::with_gil(|py| PyString::new(py, &addr_str).into());
+        if let Err(e) = PythonManager::instance().call_fn("on_connected", Some(data)) {
+            crate::pylog_error!("[AppServer] on_connected callback error: {}", e);
+        }
+    } else {
+        SpeakerManager::play_text("已连接").await?;
     }
 
     // aplay is started lazily by ensure_player_ready() on first audio send,
@@ -111,15 +122,16 @@ impl AppServer {
             }
         };
         crate::pylog!("[AppServer] ✅ 已连接: {:?}", addr);
-        AppServer::init(ws_stream).await;
+        AppServer::init(ws_stream, addr).await;
         if let Err(e) = MessageManager::instance().process_messages().await {
             crate::pylog!("[AppServer] ❌ 消息处理异常: {}", e);
         }
-        AppServer::dispose().await;
+        AppServer::dispose(addr).await;
         crate::pylog!("[AppServer] ❌ 已断开连接");
     }
 
-    async fn init(ws_stream: WsStream) {
+    async fn init(ws_stream: WsStream, addr: std::net::SocketAddr) {
+        crate::PLAYER_READY.store(false, Ordering::SeqCst);
         MessageManager::instance().init(ws_stream).await;
         MessageHandler::<Event>::instance()
             .set_handler(on_event)
@@ -131,16 +143,22 @@ impl AppServer {
         let rpc = RPC::instance();
         rpc.add_command("get_version", get_version).await;
 
-        let test = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            let _ = test().await;
+        let ready_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let _ = on_client_ready(addr).await;
         });
-        TaskManager::instance().add("test", test).await;
+        TaskManager::instance().add("on_client_ready", ready_task).await;
     }
 
-    async fn dispose() {
+    async fn dispose(addr: std::net::SocketAddr) {
+        crate::PLAYER_READY.store(false, Ordering::SeqCst);
         MessageManager::instance().dispose().await;
-        TaskManager::instance().dispose("test").await;
+        TaskManager::instance().dispose("on_client_ready").await;
+        if PythonManager::instance().has_fn("on_disconnected") {
+            let addr_str = addr.to_string();
+            let data = Python::with_gil(|py| PyString::new(py, &addr_str).into());
+            let _ = PythonManager::instance().call_fn("on_disconnected", Some(data));
+        }
     }
 }
 

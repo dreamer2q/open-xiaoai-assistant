@@ -15,7 +15,7 @@ pub mod tts;
 
 /// Tracks whether the remote aplay process is known to be freshly started.
 /// Set to false by stop_playing; checked before sending audio data.
-static PLAYER_READY: AtomicBool = AtomicBool::new(false);
+pub(crate) static PLAYER_READY: AtomicBool = AtomicBool::new(false);
 
 /// Default playback AudioConfig (24kHz, 200ms buffer).
 fn playback_config() -> AudioConfig {
