@@ -57,10 +57,13 @@ def _is_silent_reply(text: str | None) -> bool:
     return False
 
 
-def _build_claude_env(magpie_addr: str) -> dict[str, str]:
+def _build_claude_env(magpie_addr: str, config_dir: str = "") -> dict[str, str]:
     env = os.environ.copy()
     if magpie_addr:
         env["MAGPIE_ADDR"] = magpie_addr
+    if config_dir:
+        os.makedirs(config_dir, exist_ok=True)
+        env["CLAUDE_CONFIG_DIR"] = config_dir
     extra_path = f"{os.path.expanduser('~/.local/bin')}:/opt/homebrew/bin:/usr/local/bin"
     current_path = env.get("PATH", "")
     if extra_path not in current_path:
@@ -111,13 +114,14 @@ def _load_pcm_file(path: str, volume: float = 0.65) -> bytes | None:
     return pcm
 
 
-def _seed_context_tokens_from_jsonl(cwd: str, session_id: str | None) -> int:
+def _seed_context_tokens_from_jsonl(cwd: str, session_id: str | None, config_dir: str = "") -> int:
     """Best-effort read of the latest context token count from Claude's session JSONL."""
     if not cwd or not session_id:
         return 0
     try:
         slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(cwd))
-        path = os.path.expanduser(f"~/.claude/projects/{slug}/{session_id}.jsonl")
+        base = os.path.expanduser(config_dir) if config_dir else os.path.expanduser("~/.claude")
+        path = os.path.join(base, "projects", slug, f"{session_id}.jsonl")
         if not os.path.isfile(path):
             return 0
         # Read tail (~256 KiB) for speed
@@ -192,6 +196,7 @@ class _ClaudeSessionProcess:
         self.is_compacting: bool = False
         self.last_compact_at: str | None = None
         self.last_user_activity_ts: float = 0.0
+        self.reload_after_turn: bool = False
 
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
@@ -201,6 +206,7 @@ class _ClaudeSessionProcess:
         *,
         magpie_bin: str,
         magpie_addr: str,
+        config_dir: str,
         cwd: str,
         permission_mode: str,
         model: str,
@@ -217,6 +223,7 @@ class _ClaudeSessionProcess:
             await self._start_unlocked(
                 magpie_bin=magpie_bin,
                 magpie_addr=magpie_addr,
+                config_dir=config_dir,
                 cwd=cwd,
                 permission_mode=permission_mode,
                 model=model,
@@ -231,6 +238,7 @@ class _ClaudeSessionProcess:
         *,
         magpie_bin: str,
         magpie_addr: str,
+        config_dir: str,
         cwd: str,
         permission_mode: str,
         model: str,
@@ -264,7 +272,7 @@ class _ClaudeSessionProcess:
         if extra_args:
             cmd.extend(extra_args)
 
-        env = _build_claude_env(magpie_addr)
+        env = _build_claude_env(magpie_addr, config_dir)
 
         self.stderr_tail.clear()
         self.active_tasks.clear()
@@ -275,12 +283,13 @@ class _ClaudeSessionProcess:
         self._pending_compact = False
 
         if resume_session_id and self.context_tokens == 0:
-            self.context_tokens = _seed_context_tokens_from_jsonl(cwd, resume_session_id)
+            self.context_tokens = _seed_context_tokens_from_jsonl(cwd, resume_session_id, config_dir)
 
         logger.info(
             f"[Claude] Starting session process key={self.session_key} "
-            f"cwd={cwd} model={model or '<default>'} effort={effort or '<default>'} "
-            f"perm={permission_mode} sys_prompt={'yes' if append_system_prompt else 'no'} "
+            f"cwd={cwd} cfg_dir={config_dir or '~/.claude'} model={model or '<default>'} "
+            f"effort={effort or '<default>'} perm={permission_mode} "
+            f"sys_prompt={'yes' if append_system_prompt else 'no'} "
             f"resume={resume_session_id or '<new>'}"
         )
         self.proc = await asyncio.create_subprocess_exec(
@@ -529,6 +538,10 @@ class _ClaudeSessionProcess:
                 fut = self.active_turn_future
                 self.active_turn_future = None
                 fut.set_result((final_text, self.session_id, is_error))
+                if self.reload_after_turn and not self.active_tasks:
+                    self.reload_after_turn = False
+                    logger.info(f"[Claude] 🔄 Applying deferred hot-reload for key={self.session_key}")
+                    asyncio.create_task(self.stop())
                 return
 
             # 2. Silent idle auto-compact waiting?
@@ -593,6 +606,8 @@ class ClaudeManager:
     _magpie_bin = os.path.expanduser("~/.local/bin/magpie")
     _magpie_addr = "127.0.0.1:3426"
     _cwd = os.path.expanduser("~/services/ai-butler")
+    _config_dir = ""
+    _persona_path = ""
     _sessions_path = os.path.expanduser("~/services/ai-butler/sessions.json")
     _permission_mode = "bypassPermissions"
     _model = ""
@@ -694,6 +709,10 @@ class ClaudeManager:
         cls._cwd = os.path.expanduser(
             str(config.get("cwd", "~/services/ai-butler") or "~/services/ai-butler")
         )
+        raw_cfg_dir = str(config.get("config_dir", "") or "").strip()
+        cls._config_dir = os.path.expanduser(raw_cfg_dir) if raw_cfg_dir else ""
+        raw_persona = str(config.get("persona_path", "") or "").strip()
+        cls._persona_path = os.path.expanduser(raw_persona) if raw_persona else ""
         cls._sessions_path = os.path.expanduser(
             str(
                 config.get("sessions_path", "~/services/ai-butler/sessions.json")
@@ -788,7 +807,7 @@ class ClaudeManager:
 
         cls._load_persisted_sessions()
         persisted_sid = cls._persisted_sessions.get(cls._session_key)
-        cls._seeded_context_tokens = _seed_context_tokens_from_jsonl(cls._cwd, persisted_sid)
+        cls._seeded_context_tokens = _seed_context_tokens_from_jsonl(cls._cwd, persisted_sid, cls._config_dir)
 
         if cls._enabled:
             logger.info(
@@ -907,7 +926,7 @@ class ClaudeManager:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=cls._cwd,
-            env=_build_claude_env(cls._magpie_addr),
+            env=_build_claude_env(cls._magpie_addr, cls._config_dir),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -1344,7 +1363,9 @@ class ClaudeManager:
             "active_model": proc.model_active if proc else None,
             "effort": cls._effort,
             "permission_mode": cls._permission_mode,
-            "append_system_prompt_chars": len(cls._append_system_prompt),
+            "config_dir": cls._config_dir or "~/.claude",
+            "persona_path": cls._persona_path or None,
+            "append_system_prompt_chars": len(cls._build_effective_system_prompt()),
             "process_running": bool(proc and proc.is_running()),
             "is_busy": bool(proc and proc.is_busy),
             "session_id": (
@@ -1553,6 +1574,37 @@ class ClaudeManager:
         return proc
 
     @classmethod
+    def _build_effective_system_prompt(cls) -> str:
+        parts: list[str] = []
+        if cls._append_system_prompt:
+            parts.append(cls._append_system_prompt)
+        if cls._persona_path and os.path.isfile(cls._persona_path):
+            try:
+                with open(cls._persona_path, "r", encoding="utf-8") as f:
+                    persona_txt = f.read().strip()
+                if persona_txt:
+                    parts.append("【当前人设与性格（来自 persona.md）】\n" + persona_txt)
+            except Exception as exc:
+                logger.warning(f"[Claude] Failed to read persona_path: {exc}")
+        return "\n\n".join(parts)
+
+    @classmethod
+    async def schedule_reload(cls, session_key: str | None = None) -> dict[str, Any]:
+        """Gracefully recycle the Claude subprocess (preserving session_id) so updated
+        persona.md, skills, and subagents load cleanly without restarting the bridge."""
+        key = session_key or cls._session_key
+        proc = cls._processes.get(key)
+        if not proc or not proc.is_running():
+            return {"ok": True, "mode": "already_idle", "session_key": key}
+        if proc.is_busy or (proc.active_turn_future and not proc.active_turn_future.done()):
+            proc.reload_after_turn = True
+            logger.info(f"[Claude] 🔄 Scheduled hot-reload after active turn finishes (key={key})")
+            return {"ok": True, "mode": "deferred_after_turn", "session_key": key}
+        await proc.stop()
+        logger.info(f"[Claude] 🔄 Hot-reloaded idle Claude process (key={key})")
+        return {"ok": True, "mode": "reloaded_now", "session_key": key}
+
+    @classmethod
     async def _ensure_process(
         cls,
         session_proc: _ClaudeSessionProcess,
@@ -1563,11 +1615,12 @@ class ClaudeManager:
         await session_proc.ensure_started(
             magpie_bin=cls._magpie_bin,
             magpie_addr=cls._magpie_addr,
+            config_dir=cls._config_dir,
             cwd=cls._cwd,
             permission_mode=cls._permission_mode,
             model=cls._model,
             effort=cls._effort,
-            append_system_prompt=cls._append_system_prompt,
+            append_system_prompt=cls._build_effective_system_prompt(),
             extra_args=cls._extra_args,
             resume_session_id=resume_id,
         )

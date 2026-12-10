@@ -47,6 +47,7 @@ class APIServer:
         self.app.router.add_post("/api/claude/heartbeat", self.handle_claude_heartbeat)
         self.app.router.add_post("/api/claude/steer", self.handle_claude_steer)
         self.app.router.add_post("/api/claude/compact", self.handle_claude_compact)
+        self.app.router.add_post("/api/claude/reload", self.handle_claude_reload)
 
     def _create_background_task(
         self,
@@ -680,4 +681,11 @@ class APIServer:
             force=force,
             instructions=instructions,
         )
+        return web.json_response({"success": bool(result.get("ok")), "data": result})
+
+    async def handle_claude_reload(self, request: web.Request) -> web.Response:
+        """POST /api/claude/reload - Hot-reload Claude subprocess (persona/skills/agents) without dropping speaker."""
+        from core.claude import ClaudeManager
+
+        result = await ClaudeManager.schedule_reload()
         return web.json_response({"success": bool(result.get("ok")), "data": result})
