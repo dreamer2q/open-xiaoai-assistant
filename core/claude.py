@@ -1263,6 +1263,8 @@ class ClaudeManager:
         """Reassure the user concisely if auto-compact triggers mid-foreground voice turn."""
         from core.ref import get_kws, get_speaker
 
+        from core.utils.base import is_audio_input_enabled
+
         speaker = get_speaker()
         if not speaker:
             return
@@ -1273,10 +1275,11 @@ class ClaudeManager:
             was_kws_paused = bool(getattr(kws, "paused", True)) if kws else True
             if kws:
                 kws.pause()
-            try:
-                await open_xiaoai_server.stop_recording()
-            except Exception:
-                pass
+            if is_audio_input_enabled():
+                try:
+                    await open_xiaoai_server.stop_recording()
+                except Exception:
+                    pass
             try:
                 await open_xiaoai_server.stop_playing()
             except Exception:
@@ -1305,10 +1308,11 @@ class ClaudeManager:
                     except Exception:
                         pass
                 await asyncio.sleep(0.28)
-                try:
-                    await open_xiaoai_server.start_recording()
-                except Exception:
-                    pass
+                if is_audio_input_enabled():
+                    try:
+                        await open_xiaoai_server.start_recording()
+                    except Exception:
+                        pass
                 if kws and not was_kws_paused:
                     try:
                         kws.resume(cooldown_seconds=0.35)
@@ -1364,10 +1368,13 @@ class ClaudeManager:
                 except Exception as exc:
                     logger.debug(f"[Claude] suspend_listening_for_tts error: {exc}")
             else:
-                try:
-                    await open_xiaoai_server.stop_recording()
-                except Exception:
-                    pass
+                from core.utils.base import is_audio_input_enabled
+
+                if is_audio_input_enabled():
+                    try:
+                        await open_xiaoai_server.stop_recording()
+                    except Exception:
+                        pass
 
             try:
                 cls.record_spoken_text(text)
@@ -1418,10 +1425,13 @@ class ClaudeManager:
                     except Exception as exc:
                         logger.debug(f"[Claude] resume_listening_after_tts error: {exc}")
                 else:
-                    try:
-                        await open_xiaoai_server.start_recording()
-                    except Exception:
-                        pass
+                    from core.utils.base import is_audio_input_enabled
+
+                    if is_audio_input_enabled():
+                        try:
+                            await open_xiaoai_server.start_recording()
+                        except Exception:
+                            pass
                     still_active = bool(
                         getattr(EventManager, "_claude_controller", None)
                         and EventManager._claude_controller.is_active()

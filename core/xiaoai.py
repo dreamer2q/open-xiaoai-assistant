@@ -65,6 +65,11 @@ class XiaoAI:
             for keyword in wakeup_keywords
             if isinstance(keyword, str) and cls._normalize_text(keyword)
         }
+        from core.services.harness import HarnessRouter
+
+        HarnessRouter.refresh_from_config(
+            cls.config_manager.get_app_config("harness", {})
+        )
 
     @staticmethod
     def _normalize_text(text: str) -> str:
@@ -78,7 +83,13 @@ class XiaoAI:
         return bool(normalized) and normalized in cls._external_wakeup_keywords
 
     @classmethod
-    async def _suppress_dialog(cls, dialog_id: str, reason: str):
+    async def _suppress_dialog(
+        cls,
+        dialog_id: str,
+        reason: str,
+        *,
+        force: bool = False,
+    ):
         if not dialog_id:
             return
 
@@ -102,23 +113,29 @@ class XiaoAI:
         now = time.monotonic()
         cls._last_suppressed_at = now
         last_attempt = cls._suppressed_dialog_last_attempt.get(dialog_id, 0.0)
-        if not is_new_dialog and (now - last_attempt) < cls._SUPPRESS_RETRY_INTERVAL:
+        # Never skip suppression on active playback namespaces (SpeechSynthesizer/AudioPlayer)
+        # even if they arrive <150ms after is_final.
+        retry_interval = 0.02 if force else cls._SUPPRESS_RETRY_INTERVAL
+        if not is_new_dialog and (now - last_attempt) < retry_interval:
             return
 
         cls._suppressed_dialog_last_attempt[dialog_id] = now
         try:
-            # Cancel XiaoAI native mediaplayer TTS queue + pause music without killing
-            # our own miplayer/tts_play.sh process.
-            # On OH2P, mphelper pause only pauses media=common (music), NOT native cloud TTS;
-            # mediaplayer player_wakeup start+stop clears mediaplayer TTS immediately.
-            await cls.speaker.run_shell(
+            # Cancel XiaoAI native mediaplayer TTS queue + pause music in a single low-latency RPC
+            # without restarting mico_aivs_lab (never call abort_xiaoai) and without killing our
+            # own miplayer/tts_play.sh process.
+            cmd = (
                 'ubus -t 1 call mediaplayer player_wakeup \'{"action":"start"}\' >/dev/null 2>&1; '
                 'ubus -t 1 call mediaplayer player_wakeup \'{"action":"stop"}\' >/dev/null 2>&1; '
-                'mphelper pause >/dev/null 2>&1',
-                timeout=3000,
+                'mphelper pause >/dev/null 2>&1'
             )
             if is_new_dialog:
-                await cls.speaker.wake_up(awake=False)
+                cmd += (
+                    '; ubus -t 1 call pnshelper event_notify \'{"src":3,"event":7}\' >/dev/null 2>&1'
+                    '; sleep 0.08'
+                    '; ubus -t 1 call pnshelper event_notify \'{"src":3,"event":8}\' >/dev/null 2>&1'
+                )
+            await cls.speaker.run_shell(cmd, timeout=3000)
         except Exception as exc:
             logger.debug(
                 f"[XiaoAI] Failed to pause suppressed dialog {dialog_id}: {exc}"
@@ -193,6 +210,7 @@ class XiaoAI:
                     await cls._suppress_dialog(
                         dialog_id,
                         f"{namespace}.{header_name}",
+                        force=(namespace in {"SpeechSynthesizer", "AudioPlayer"}),
                     )
                     return
                 if namespace == "Dialog" and header_name == "Finish":
@@ -234,12 +252,14 @@ class XiaoAI:
                         is_vad_begin=is_vad_begin,
                     ):
                         if dialog_id and text and is_final:
+                            cls._last_final_dialog_id = dialog_id
+                            cls._last_final_at = time.monotonic()
                             await cls._suppress_dialog(
                                 dialog_id,
-                                f"Bridge 接管原生 ASR",
+                                "Bridge 接管原生 ASR",
                             )
                         return
-                    
+
                     # 只有明确的 is_vad_begin=False 且没有文本时才触发唤醒
                     # 避免重复触发（OH2P 会在 is_final 后 20-40ms 补发一条同/空 dialog 的收尾空包）
                     if not text and is_vad_begin is False:
@@ -256,25 +276,43 @@ class XiaoAI:
                         logger.wakeup("小爱同学", module="XiaoAI")
                         cls.conversation.reset_retries()
                         EventManager.on_interrupt()
-                    elif text and is_final and cls._is_external_wakeup_text(text):
-                        cls._last_final_dialog_id = dialog_id
-                        cls._last_final_at = time.monotonic()
-                        await cls._suppress_dialog(
-                            dialog_id,
-                            f"外部唤醒词接管: {text}",
-                        )
-                        await EventManager.wakeup(text, "kws")
-                        return
                     elif text and is_final:
                         cls._last_final_dialog_id = dialog_id
                         cls._last_final_at = time.monotonic()
+
+                        from core.services.harness import HarnessRouter
+
+                        if HarnessRouter.is_enabled():
+                            decision = HarnessRouter.match(text)
+                            if decision.matched:
+                                logger.info(
+                                    f"[XiaoAI] 🧭 Harness 命中 [{decision.rule_name}] -> "
+                                    f"{decision.backend}:{decision.action} | "
+                                    f"raw={text!r} payload={decision.payload!r}"
+                                )
+                                cls.conversation.stop()
+                                await cls._suppress_dialog(
+                                    dialog_id,
+                                    f"Harness 路由({decision.rule_name}): {text}",
+                                )
+                                await EventManager.dispatch_harness_route(decision)
+                                return
+                        elif cls._is_external_wakeup_text(text):
+                            await cls._suppress_dialog(
+                                dialog_id,
+                                f"外部唤醒词接管: {text}",
+                            )
+                            await EventManager.wakeup(text, "kws")
+                            return
+
                         logger.info(f"[XiaoAI] 🔥 收到指令: {text}")
                         cls.conversation.reset_retries()
                         await cls.conversation.handle_text_command(
                             text,
                             get_speaker(),
                         )
-                        await EventManager.wakeup(text, "xiaoai")
+                        if not HarnessRouter.is_enabled() or HarnessRouter.fallback_to_before_wakeup():
+                            await EventManager.wakeup(text, "xiaoai")
                     elif is_final and not text:
                         logger.debug("[XiaoAI] 🛑 小爱监听超时自动退出")
                         await cls.conversation.handle_listening_timeout(

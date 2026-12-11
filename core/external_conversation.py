@@ -526,6 +526,10 @@ class ExternalConversationController:
 
     async def _stop_recording(self):
         """Kill the remote arecord process so the mic doesn't pick up TTS."""
+        from core.utils.base import is_audio_input_enabled
+
+        if not is_audio_input_enabled():
+            return
         try:
             await open_xiaoai_server.stop_recording()
             logger.debug("Recording stopped", module=self.LOG_MODULE)
@@ -534,6 +538,10 @@ class ExternalConversationController:
 
     async def _start_recording(self):
         """Restart the remote arecord process to resume mic input."""
+        from core.utils.base import is_audio_input_enabled
+
+        if not is_audio_input_enabled():
+            return
         try:
             await open_xiaoai_server.start_recording()
             logger.debug("Recording started", module=self.LOG_MODULE)

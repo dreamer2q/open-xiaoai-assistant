@@ -7,6 +7,16 @@ def get_env(key: str, default_value: str | None = None):
     return os.environ.get(key, default_value)
 
 
+def is_audio_input_enabled() -> bool:
+    """Return True if local mic audio input (arecord/VAD/KWS/local_asr) is enabled."""
+    return os.environ.get("AUDIO_INPUT_ENABLE", "true").strip().lower() in (
+        "true",
+        "1",
+        "yes",
+        "on",
+    )
+
+
 def to_set(data):
     if isinstance(data, list):
         return list(set(data))

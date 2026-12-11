@@ -219,7 +219,7 @@ class StartupAnnouncer:
             input_mode = str(cm.get_app_config(f"{backend_key}.input_mode", "local_asr")).strip().lower()
         asr_provider = str(cm.get_app_config("asr.model", "sense_voice")).strip().lower()
         if input_mode == "xiaoai_asr":
-            asr_label = "小爱识别"
+            asr_label = "小爱原厂识别"
         elif asr_provider == "doubao":
             asr_label = "豆包识别"
         else:
@@ -653,13 +653,17 @@ class StartupAnnouncer:
 
             led_enabled = bool(startup_cfg.get("led_enabled", True)) if configured else False
             from core.ref import get_kws
+            from core.utils.base import is_audio_input_enabled
+
+            audio_input_on = is_audio_input_enabled()
             kws = get_kws()
             if kws:
                 kws.pause()
-            try:
-                await open_xiaoai_server.stop_recording()
-            except Exception:
-                pass
+            if audio_input_on:
+                try:
+                    await open_xiaoai_server.stop_recording()
+                except Exception:
+                    pass
 
             try:
                 try:
@@ -699,10 +703,11 @@ class StartupAnnouncer:
                 if led_enabled:
                     await cls._set_speaking_led(False)
                 await asyncio.sleep(0.30)
-                try:
-                    await open_xiaoai_server.start_recording()
-                except Exception:
-                    pass
+                if audio_input_on:
+                    try:
+                        await open_xiaoai_server.start_recording()
+                    except Exception:
+                        pass
                 if kws and not cls._is_conversation_active():
                     try:
                         kws.resume(cooldown_seconds=0.40)

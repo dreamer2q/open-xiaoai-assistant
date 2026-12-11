@@ -78,8 +78,21 @@ class ClaudeConversationController(ExternalConversationController):
 
     _pending_paused_media: bool = False
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        initial_utterance: str | None = None,
+        single_turn: bool = False,
+        attach_busy_turn: bool = False,
+        ack_sound: bool = False,
+    ):
         super().__init__()
+        self._initial_utterance: str | None = (
+            initial_utterance.strip() if isinstance(initial_utterance, str) and initial_utterance.strip() else None
+        )
+        self._single_turn: bool = bool(single_turn)
+        self._attach_busy_turn: bool = bool(attach_busy_turn)
+        self._ack_sound: bool = bool(ack_sound)
         self._thinking = False
         self._steering = False
         self._speaking = False
@@ -136,17 +149,33 @@ class ClaudeConversationController(ExternalConversationController):
             logger.debug(f"_resume_media_if_paused error: {exc}", module=self.LOG_MODULE)
 
     async def suspend_listening_for_tts(self):
-        """Temporarily mute remote mic & pause VAD while a proactive announcement speaks."""
+        """Temporarily mute mic/native listening while a proactive announcement speaks."""
         self._proactive_suspended = True
+        if self.uses_xiaoai_asr():
+            await self._stop_xiaoai_native_listening()
+            return
         vad = self._active_vad or get_vad()
         if vad:
             vad.pause()
         await self._stop_recording()
 
     async def resume_listening_after_tts(self):
-        """Resume remote mic & VAD cleanly after a proactive announcement finishes."""
+        """Resume mic/native listening cleanly after a proactive announcement finishes."""
         self._proactive_suspended = False
         if not self.active:
+            return
+        if self.uses_xiaoai_asr():
+            if self._xiaoai_asr_future and not self._xiaoai_asr_future.done():
+                speaker = get_speaker()
+                if speaker:
+                    try:
+                        await speaker.wake_up(awake=True, silent=True)
+                        await self._set_led("listening")
+                    except Exception as exc:
+                        logger.debug(
+                            f"Failed to resume XiaoAI native listening: {exc}",
+                            module=self.LOG_MODULE,
+                        )
             return
         await self._start_recording()
         vad = self._active_vad or get_vad()
@@ -158,7 +187,6 @@ class ClaudeConversationController(ExternalConversationController):
                 pass
             vad.resume("speech")
             await self._set_led("listening")
-        self._thinking_pcm_cache: tuple[str, float, bytes] | None = None
 
     def is_thinking(self) -> bool:
         return self.active and self._thinking and not self._steering
@@ -612,12 +640,15 @@ class ClaudeConversationController(ExternalConversationController):
             await self._set_led("listening")
             return
 
+        from core.utils.base import is_audio_input_enabled
+
         kws = get_kws()
         active_vad = vad or get_vad()
         if active_vad:
             active_vad.pause()
 
-        barge_in_enabled = bool(self._cfg("barge_in_enabled", True))
+        local_audio_active = is_audio_input_enabled() and not self.uses_xiaoai_asr()
+        barge_in_enabled = bool(self._cfg("barge_in_enabled", True)) and local_audio_active
         drain_s = max(0.15, float(self._cfg("post_tts_drain_seconds", 0.30)))
         barged_in = False
 
@@ -625,17 +656,18 @@ class ClaudeConversationController(ExternalConversationController):
             ClaudeManager.record_spoken_text(str(response))
             await self._stop_pcm_player()
 
-            if barge_in_enabled:
-                await self._start_recording()
-                if kws:
-                    try:
-                        kws.resume(cooldown_seconds=0.35)
-                    except TypeError:
-                        kws.resume()
-            else:
-                if kws:
-                    kws.pause()
-                await self._stop_recording()
+            if local_audio_active:
+                if barge_in_enabled:
+                    await self._start_recording()
+                    if kws:
+                        try:
+                            kws.resume(cooldown_seconds=0.35)
+                        except TypeError:
+                            kws.resume()
+                else:
+                    if kws:
+                        kws.pause()
+                    await self._stop_recording()
 
             self._speaking = True
             self._barge_in_interrupted = False
@@ -677,13 +709,17 @@ class ClaudeConversationController(ExternalConversationController):
             if not self.active:
                 return
 
+            if self._single_turn:
+                await self._set_led("off")
+                return
+
             # Anti-echo barrier without slow remote arecord kill/respawn:
             # VAD stays paused (unregistered from GlobalStream) during drain + notify chime,
             # then buffer is flushed cleanly so listening starts immediately with 0ms startup lag.
             self._just_barged_in = barged_in
             if active_vad:
                 active_vad.pause()
-            if not barge_in_enabled:
+            if local_audio_active and not barge_in_enabled:
                 await self._start_recording()
             await asyncio.sleep(drain_s)
             await self._play_notify()
@@ -701,10 +737,11 @@ class ClaudeConversationController(ExternalConversationController):
             except Exception:
                 pass
             await self._wait_for_silence(vad)
-        await self._set_led("listening")
+        if not self.uses_xiaoai_asr():
+            await self._set_led("listening")
 
     async def _conversation_loop(self):
-        # Inherit paused-media flag if before_wakeup paused media, else check now
+        # Inherit paused-media flag if before_wakeup/harness paused media, else check now
         if self.__class__._pending_paused_media:
             self._paused_media_on_enter = True
             self.__class__._pending_paused_media = False
@@ -713,21 +750,64 @@ class ClaudeConversationController(ExternalConversationController):
                 self._paused_media_on_enter = True
                 self.__class__._pending_paused_media = False
 
-        # Keep remote arecord warm (no kill/respawn lag); pause VAD during "我在" tail + "叮" cue
         vad = get_vad()
         if vad:
             vad.pause()
-        await asyncio.sleep(0.15)
-        await self._play_notify()
-        await asyncio.sleep(0.10)
-        if vad and getattr(vad, "stream", None):
-            try:
-                vad.stream.clear_input()
-            except Exception:
-                pass
-        logger.debug("Ready to listen (entering turn loop)", module=self.LOG_MODULE)
 
         try:
+            # Fast-path: one-sentence Harness dispatch (or Steer re-attach) without waiting for "我在" + Turn 1 speech
+            if self._attach_busy_turn or self._initial_utterance:
+                if self._ack_sound and not self._has_thinking_sound():
+                    await self._play_notify()
+                if self._attach_busy_turn:
+                    self._attach_busy_turn = False
+                    response = await self._wait_with_steer_and_led(
+                        ClaudeManager.wait_active_turn()
+                    )
+                    if not self.active:
+                        await self._set_led("off")
+                        return
+                    if response is None:
+                        async with ClaudeManager._get_tts_lock():
+                            await self._set_led("speaking")
+                            speaker = get_speaker()
+                            if speaker:
+                                await speaker.play(text="抱歉，我刚才没反应过来，你可以再说一遍")
+                    else:
+                        await self._speak_reply_and_resume_listen(response, vad=None)
+                    if self._single_turn or not self.active:
+                        await self._set_led("off")
+                        return
+                else:
+                    first_text = self._initial_utterance
+                    self._initial_utterance = None
+                    first_res = await self._dispatch_utterance(first_text, vad=None)
+                    if first_res == "exit":
+                        if self.active:
+                            async with ClaudeManager._get_tts_lock():
+                                if self.active:
+                                    await self._stop_recording()
+                                    await self._set_led("speaking")
+                                    await self._call_after_wakeup()
+                                    await asyncio.sleep(0.25)
+                                    await self._start_recording()
+                        await self._set_led("off")
+                        return
+                    if first_res == "error" or self._single_turn or not self.active:
+                        await self._set_led("off")
+                        return
+            else:
+                # Standard entry after "我在": brief acoustic drain + ready chime before listening
+                await asyncio.sleep(0.15)
+                await self._play_notify()
+                await asyncio.sleep(0.10)
+                if vad and getattr(vad, "stream", None):
+                    try:
+                        vad.stream.clear_input()
+                    except Exception:
+                        pass
+                logger.debug("Ready to listen (entering turn loop)", module=self.LOG_MODULE)
+
             while self.active:
                 if self.uses_xiaoai_asr():
                     result = await self._run_one_turn_with_xiaoai_asr()
@@ -786,12 +866,24 @@ class ClaudeConversationController(ExternalConversationController):
 
         matched_enroll = VoiceprintService.match_enroll_keyword(text)
         if matched_enroll:
+            if self.uses_xiaoai_asr():
+                await self._speak_system_prompt(
+                    "当前是小爱原厂语音模式，声纹功能仅在本地识别模式下可用。",
+                    vad=None,
+                )
+                return "continue"
             logger.info(f"🪪 触发声纹录入指令: {matched_enroll!r}", module=self.LOG_MODULE)
             await self._run_voiceprint_enrollment(vad)
             return "continue"
 
         matched_vp_test = VoiceprintService.match_test_keyword(text)
         if matched_vp_test:
+            if self.uses_xiaoai_asr():
+                await self._speak_system_prompt(
+                    "当前是小爱原厂语音模式，声纹功能仅在本地识别模式下可用。",
+                    vad=None,
+                )
+                return "continue"
             logger.info(f"🪪 触发声纹测试指令: {matched_vp_test!r}", module=self.LOG_MODULE)
             await self._run_voiceprint_test(vad)
             return "continue"

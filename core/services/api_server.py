@@ -55,6 +55,9 @@ class APIServer:
         self.app.router.add_post("/api/voiceprint/config", self.handle_voiceprint_config)
         self.app.router.add_post("/api/voiceprint/enroll", self.handle_voiceprint_enroll)
         self.app.router.add_post("/api/voiceprint/reset", self.handle_voiceprint_reset)
+        # Harness router inspection & dry-run endpoints
+        self.app.router.add_get("/api/harness/status", self.handle_harness_status)
+        self.app.router.add_post("/api/harness/match", self.handle_harness_match)
 
     def _create_background_task(
         self,
@@ -854,3 +857,30 @@ class APIServer:
                 "data": {"started": True, "message": "Voiceprint enrollment started on speaker"},
             }
         )
+
+    async def handle_harness_status(self, request: web.Request) -> web.Response:
+        """GET /api/harness/status - Return compiled HarnessRouter rules and stats."""
+        from core.services.harness import HarnessRouter
+
+        return web.json_response({"success": True, "data": HarnessRouter.get_status()})
+
+    async def handle_harness_match(self, request: web.Request) -> web.Response:
+        """POST /api/harness/match - Dry-run an utterance against HarnessRouter."""
+        from core.services.harness import HarnessRouter
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"success": False, "error": "Invalid JSON body"},
+                status=400,
+            )
+        text = str(body.get("text", "") or "").strip()
+        if not text:
+            return web.json_response(
+                {"success": False, "error": "Missing required field: text"},
+                status=400,
+            )
+        record_stats = bool(body.get("record_stats", False))
+        decision = HarnessRouter.match(text, record_stats=record_stats)
+        return web.json_response({"success": True, "data": decision.to_dict()})

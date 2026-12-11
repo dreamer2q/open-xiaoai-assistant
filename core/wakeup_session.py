@@ -34,23 +34,28 @@ class WakeupSessionManager:
         return XiaoAI.async_loop
 
     async def _stop_device_playback(self):
-        """Stop all audio playback on the device and restart recording.
+        """Stop all audio playback on the device and restart recording if enabled.
 
         - killall tts_play.sh miplayer: stop blocking TTS (tts_play.sh + child miplayer)
         - mphelper pause: stop non-blocking TTS (mibrain text_to_speech via mediaplayer)
         - stop_playing: kill aplay (our PCM channel)
-        - start_playing / start_recording: restart audio streams
+        - start_recording: restart remote arecord ONLY when AUDIO_INPUT_ENABLE is true
         """
+        from core.utils.base import is_audio_input_enabled
+
+        audio_input_on = is_audio_input_enabled()
         speaker = get_speaker()
         if speaker:
             await speaker.stop_device_audio()
-            import open_xiaoai_server
-            await open_xiaoai_server.start_recording()
+            if audio_input_on:
+                import open_xiaoai_server
+                await open_xiaoai_server.start_recording()
             return
 
         import open_xiaoai_server
         await open_xiaoai_server.stop_playing()
-        await open_xiaoai_server.start_recording()
+        if audio_input_on:
+            await open_xiaoai_server.start_recording()
 
     def on_interrupt(self):
         logger.info("[Wakeup] XiaoAI wakeup — interrupting active sessions")
@@ -299,7 +304,146 @@ class WakeupSessionManager:
             if kws:
                 kws.resume()
 
-    async def _start_claude_conversation(self):
+    async def dispatch_harness_route(self, decision):
+        """Dispatch a matched RouteDecision from HarnessRouter."""
+        from core.claude import ClaudeManager
+        from core.claude_conversation import ClaudeConversationController
+        from core.openclaw import OpenClawManager
+        from core.openai import OpenAIManager
+        from core.qwenpaw import QwenPawManager
+
+        if not decision or not decision.matched:
+            return
+
+        # Reset default session keys before applying optional rule override
+        OpenClawManager._session_key = self.config.get_app_config("openclaw", {}).get(
+            "session_key", "agent:main:open-xiaoai-bridge"
+        )
+        OpenAIManager._session_key = self.config.get_app_config("openai", {}).get(
+            "session_key", "agent:default:open-xiaoai-bridge"
+        )
+        QwenPawManager._session_key = self.config.get_app_config("qwenpaw", {}).get(
+            "session_key", "agent:default:open-xiaoai-bridge"
+        )
+        ClaudeManager._session_key = self.config.get_app_config("claude", {}).get(
+            "session_key", "agent:butler:open-xiaoai-bridge"
+        )
+
+        backend = decision.backend
+        action = decision.action
+        payload = decision.payload
+        speaker = get_speaker()
+        app = get_app()
+
+        if decision.session_key:
+            if backend == "claude":
+                ClaudeManager.set_session_key(decision.session_key)
+            elif backend == "openclaw":
+                OpenClawManager.set_session_key(decision.session_key)
+            elif backend == "openai":
+                OpenAIManager.set_session_key(decision.session_key)
+            elif backend == "qwenpaw":
+                QwenPawManager.set_session_key(decision.session_key)
+
+        if backend == "claude":
+            if action == "fire_and_forget":
+                if payload and app:
+                    await app.send_to_claude(payload)
+                if decision.ack_text and speaker:
+                    ClaudeManager.record_spoken_text(decision.ack_text)
+                    await speaker.play(text=decision.ack_text)
+                return
+
+            if action == "enter_conversation":
+                await self.reset_all_sessions()
+                await ClaudeConversationController.pause_media_if_playing()
+                if decision.ack_text and speaker:
+                    async with ClaudeManager._get_tts_lock():
+                        ClaudeManager.record_spoken_text(decision.ack_text)
+                        try:
+                            await speaker.run_shell(
+                                '/bin/shut_led 41 2>/dev/null; /bin/shut_led 2 2>/dev/null; '
+                                '/bin/show_led 3 2>/dev/null; '
+                                'ubus -t 1 call mic_audio set_event \'{"event":1,"value":2}\' >/dev/null 2>&1',
+                                timeout=2000,
+                            )
+                        except Exception:
+                            pass
+                        await speaker.play(text=decision.ack_text, blocking=True)
+                await self._start_claude_conversation()
+                return
+
+            if action in ("dispatch_and_chat", "single_turn"):
+                single_turn = action == "single_turn"
+                if ClaudeManager.is_busy() and payload:
+                    if self._claude_controller and self._claude_controller.is_active():
+                        logger.info(
+                            f"[Wakeup] Harness Steer into active Claude session: {payload}"
+                        )
+                        await ClaudeManager.steer(payload)
+                        return
+                    logger.info(
+                        f"[Wakeup] Harness Steer & re-attach busy Claude turn: {payload}"
+                    )
+                    await self.reset_all_sessions()
+                    await ClaudeManager.steer(payload)
+                    await self._start_claude_conversation(
+                        attach_busy_turn=True,
+                        single_turn=single_turn,
+                        ack_sound=decision.ack_sound,
+                    )
+                    return
+
+                await self.reset_all_sessions()
+                await ClaudeConversationController.pause_media_if_playing()
+                await self._start_claude_conversation(
+                    initial_utterance=payload or None,
+                    single_turn=single_turn,
+                    ack_sound=decision.ack_sound,
+                )
+                return
+
+        # Generic handling for other backends
+        await self.reset_all_sessions()
+        if action == "fire_and_forget" and payload and app:
+            if backend == "openclaw":
+                await app.send_to_openclaw(payload)
+            elif backend == "openai":
+                await app.send_to_openai(payload)
+            elif backend == "qwenpaw":
+                await app.send_to_qwenpaw(payload)
+            if decision.ack_text and speaker:
+                await speaker.play(text=decision.ack_text)
+            return
+
+        if action == "single_turn" and payload and app:
+            if backend == "openclaw":
+                await app.send_to_openclaw_and_play_reply(payload)
+            elif backend == "openai":
+                await app.send_to_openai_and_play_reply(payload)
+            elif backend == "qwenpaw":
+                await app.send_to_qwenpaw_and_play_reply(payload)
+            return
+
+        if decision.ack_text and speaker:
+            await speaker.play(text=decision.ack_text)
+        if backend == "openclaw":
+            await self._start_openclaw_conversation()
+        elif backend == "openai":
+            await self._start_openai_conversation()
+        elif backend == "qwenpaw":
+            await self._start_qwenpaw_conversation()
+        elif backend == "xiaozhi":
+            self.on_wakeup()
+
+    async def _start_claude_conversation(
+        self,
+        *,
+        initial_utterance: str | None = None,
+        single_turn: bool = False,
+        attach_busy_turn: bool = False,
+        ack_sound: bool = False,
+    ):
         """Start a Claude Code continuous conversation session."""
         from core.claude_conversation import ClaudeConversationController
 
@@ -307,7 +451,12 @@ class WakeupSessionManager:
         if kws:
             kws.pause()
         try:
-            self._claude_controller = ClaudeConversationController()
+            self._claude_controller = ClaudeConversationController(
+                initial_utterance=initial_utterance,
+                single_turn=single_turn,
+                attach_busy_turn=attach_busy_turn,
+                ack_sound=ack_sound,
+            )
             self._claude_task = asyncio.create_task(self._claude_controller.start())
             await self._claude_task
         except asyncio.CancelledError:
